@@ -54,7 +54,7 @@ abstractions built on Mojo's compile-time reflection, traits, and origin model:
   persistent rewriting are needed.
 
 Every piece of this design runs on Mojo 1.2 today without compiler changes and
-is validated in the [FP Mojo prototype][fp] (`8d633f7`). The only near-term
+is validated in the [FP Mojo prototype][fp] (`60f1960`). The only near-term
 language change needed to eliminate user boilerplate is immutable
 origin-preserving payload projection on `EnumLike` / `UnionLike`; optional
 syntax sugar such as `indirect` cases or `match recursive` can be considered
@@ -389,6 +389,21 @@ share one reflection-based steal-and-drop-ref worklist in
 Leaf cells allocate no worklist buffer, and both 1,000,000-deep chains and deep
 repeated-child DAGs release in constant native stack space.
 
+**Caveat for custom `__deinit__`.** Because `unsafe_deinit_pointee()` runs a
+struct's `__deinit__` body and its field destructors as one indivisible step,
+library-level iterative teardown must detach child handles *before* invoking
+the cell's destructor. Recursive types and constructors using
+compiler-synthesized destructors—including those whose non-child payload fields
+define custom destructors (such as `String`, `List`, or resource wrappers)—are
+unaffected, because non-child field destructors never observe sibling child
+fields. However, a custom `__deinit__` written directly on a recursive target
+or constructor must not inspect or copy its detached recursive child fields
+(`List` and `Optional` child fields appear empty, and direct child handles are
+detached and guarded by safe-mode assertions). Custom cleanup should instead be
+placed on a non-child payload field; see
+[Initial Restrictions and Future Directions](#initial-restrictions-and-future-directions)
+for the small reflection predicate that would close this gap statically.
+
 ## Generic Traversal, Folding, and Memoization
 
 The same reflection primitives that drive iterative teardown also power generic
@@ -477,8 +492,11 @@ traversal:
     is active, the traversal loop carries only an 8-byte null pointer until the
     first shared node is stored (0 bytes when unmemoized), delegating lookup,
     insertion, and cleanup to `@no_inline` helpers over an append-only
-    Fibonacci-hashed open-addressed pointer table. Owned `Next` targets bypass
-    memoization because their cell addresses may be reused once freed.
+    Fibonacci-hashed open-addressed table supporting arbitrary `Int` identities
+    (including `0` for arena-indexed handles). Owned `Next` targets bypass
+    memoization, and any shared descendant cached while an owned `Next` subtree
+    is active is pinned until the match returns so freed ephemeral cells cannot
+    suffer ABA address reuse.
 
 ## Integration with `EnumLike` and Pattern Matching
 
@@ -515,7 +533,7 @@ With that single change in place:
 The complete design—Tier 1 protocols, `Owned[T]`, `Indirect[T]`, `Node[F]`,
 shared worklist release, generic algorithms, pointer memoization with
 `MAY_SHARE`, and the specialized `fp.match` engine—is implemented on Mojo 1.2.0
-(`2016d0cd`) in [FP Mojo (`8d633f7`)][fp].
+(`2016d0cd`) in [FP Mojo (`60f1960`)][fp].
 
 ### AOT `-O3` Benchmarks (Linux x86-64, Mojo 1.2.0)
 
@@ -524,14 +542,14 @@ Measured with `tests/benchmarks/bench_match.mojo` and
 median, checksum-verified against hand-written native recursion and native
 `ArcPointer`). Ratios are `library / native`:
 
-| Benchmark | Workload | Baseline (`main`) | Revised (`8d633f7`) |
+| Benchmark | Workload | Baseline (`main`) | Revised (`60f1960`) |
 |:----------|:---------|------------------:|--------------------:|
 | `match_balanced` | 9,556-node balanced `BenchExpr` tree (`Num`/`Add`/`Neg`, depth 18) | `4.44×` | `1.03–1.07×` (`12.3–13.0 µs` vs `11.7–12.6 µs`) |
 | `match_chain` | 10,000-deep left-leaning chain | `1.43×` | `0.34–0.35×` (`28.7–39.2 µs` vs `84.1–113.7 µs`) |
-| `match_large` | 262,143-node full binary tree | `4.40×` (`1,644 µs`) | `1.17×` (`426 µs` vs `364 µs`) |
+| `match_large` | 262,143-node full binary tree | `4.40×` (`1,644 µs`) | `1.16–1.17×` (`426 µs` vs `364 µs`) |
 | `node_revisions` | 32 path-copy edits + match + drop on 65,535-node shared DAG | `2.17×` (`15.41 ms`) | `0.93–0.96×` (`6.31–6.54 ms` vs `6.59–6.83 ms`) |
-| `node_drop` | Drop 262,143-node binary tree | `0.88×` (`8.51 ms`) | `0.60×` (`5.86–5.92 ms` vs `9.67–9.84 ms`) |
-| `node_traverse` | Pre-order visit over 262,143-node binary tree | — | `0.51–0.54×` (`0.68–0.71 ms` vs `1.31–1.33 ms`) |
+| `node_drop` | Drop 262,143-node binary tree | `0.88×` (`8.51 ms`) | `0.60–0.61×` (`5.86–5.92 ms` vs `9.67–9.84 ms`) |
+| `node_traverse` | Pre-order visit over 262,143-node binary tree | — | `0.49–0.54×` (`0.68–0.71 ms` vs `1.31–1.33 ms`) |
 | `rewrite_balanced` | Bottom-up persistent rewrite over 9,556-node tree | `1.39×` | `1.09–1.40×` |
 
 In `match_large`, LLVM applies accumulator tail-recursion elimination to integer
@@ -543,13 +561,13 @@ total AOT `-O3` `.text` size is `29,024` bytes.
 
 ### Validation Matrix
 
-| Property | Verified By ([FP Mojo `8d633f7`][fp]) |
+| Property | Verified By ([FP Mojo `60f1960`][fp]) |
 |:---------|:--------------------------------------|
 | Tier 1 `InductiveUnion` over `Owned`, `Indirect`, and `Node` | [`test_inductive_protocol.mojo`][test-inductive] (`-O0`, `-O3`, AOT ASAN) |
 | Move-only recursive trees and stateful `mut` folds | [`test_inductive_protocol.mojo`][test-inductive] |
 | Typed error propagation and leak-free unwind (ASAN) | [`test_inductive_protocol.mojo`][test-inductive], [`test_match_errors.mojo`][test-errors] |
 | 1,000,000-deep chain and repeated-child DAG teardown | [`test_match_cleanup.mojo`][test-cleanup], [`test_node_dag_release.mojo`][test-dag-release] (AOT ASAN) |
-| `MAY_SHARE` strict-tree proof, memo table resize, `Next` DAG safety, ternary fast path | [`test_inductive_protocol.mojo`][test-inductive] |
+| `MAY_SHARE` strict-tree proof, zero-id memo table, `Next` ABA safety, ternary fast path | [`test_inductive_protocol.mojo`][test-inductive] |
 | Immutable `deref`, ambiguous `Cases.project`, `Copyable` memo, `Equatable` eq | [`tests/compile_fail/inductive_*.mojo`][compile-fail-dir] (5/5 fixtures) |
 | Unified `SumView` matching (`Choice`, `Result`, `ControlFlow`, `Ior`, user sums) | [`test_match_single.mojo`][test-single], [`test_match_tuples.mojo`][test-tuples], [`test_inductive_protocol.mojo`][test-inductive] |
 | 16-clause scaling and exhaustiveness | [`test_match_many_clauses.mojo`][test-many] |
@@ -559,7 +577,7 @@ total AOT `-O3` `.text` size is `29,024` bytes.
 ```bash
 git clone https://github.com/Spellbound-Mojo/fp_mojo.git
 cd fp_mojo
-git checkout 8d633f7ed600c2078adbbdc98aa829ccc8049718
+git checkout 60f19604b8548ae591ae37037ee568cea47ff1ec
 pixi run mojo run -I src --Werror tests/runtime/test_inductive_protocol.mojo
 pixi run mojo run -I src --Werror tests/ownership/test_node_dag_release.mojo
 pixi run mojo run -I src --Werror tests/ownership/test_match_cleanup.mojo
@@ -577,6 +595,15 @@ adoption path simple:
   `Optional[Self.Child]`. Extending the same adapters to
   `Dict[K, Self.Child]` and fixed tuples can follow once iteration order, key
   copyability, and rebuilding semantics are settled.
+- **Custom `__deinit__` detection:** Current compile-time reflection cannot
+  distinguish a user-defined `__deinit__` from a compiler-synthesized
+  destructor when a struct contains non-trivial fields (such as `String` or
+  child handles). Adding a small reflection predicate such as
+  `reflect[T].has_custom_deinit()` would allow iterative handles to either
+  reject custom destructors directly on recursive targets at compile time or
+  automatically fall back to standard recursive destruction, eliminating the
+  detached-child caveat statically while preserving O(1)-stack teardown for all
+  synthesized-destructor types.
 - Once `EnumLike` / `UnionLike` exposes immutable payload projection (as
   outlined above), the core traits (`InductiveUnion`, `ChildHandle`,
   `Identifiable`) and canonical handles (`Owned[T]` / `Indirect[T]`, or
@@ -634,27 +661,27 @@ layer directly on top:
 - **Forum feedback:** Chris Lattner, [Companion Proposal: Inductive Enums and Structural Recursion (Post 15)][chris-feedback] (Nov 8, 2026)
 - **Mojo Enums and Unions Proposal:** [`enums.md`](enums.md)
 - **Mojo Pattern Matching Proposal:** [`pattern-matching.md`](pattern-matching.md)
-- **FP Mojo Prototype (`8d633f7`):** [Repository tree][fp] ([`protocols.mojo`][protocols], [`indirect.mojo`][indirect], [`data.mojo`][data], [`_reclaim.mojo`][reclaim], [`_memo.mojo`][memo], [`algorithms.mojo`][algorithms], [`_engine.mojo`][engine], [`matching.md`][architecture])
+- **FP Mojo Prototype (`60f1960`):** [Repository tree][fp] ([`protocols.mojo`][protocols], [`indirect.mojo`][indirect], [`data.mojo`][data], [`_reclaim.mojo`][reclaim], [`_memo.mojo`][memo], [`algorithms.mojo`][algorithms], [`_engine.mojo`][engine], [`matching.md`][architecture])
 - **Counting Immutable Beans:** Sebastian Ullrich and Leonardo de Moura, IFL 2019 / 2020 ([arXiv:1908.05647](https://arxiv.org/abs/1908.05647))
 - **Perceus:** Alex Reinking, Ningning Xie, Leonardo de Moura, and Daan Leijen, *Perceus: Garbage Free Reference Counting with Reuse*, PLDI 2021 ([doi:10.1145/3453483.3454032](https://doi.org/10.1145/3453483.3454032))
 - **Lean 4 runtime:** Iterative reference-counted object release ([`src/runtime/object.cpp`](https://github.com/leanprover/lean4/blob/3e00134f7966ba8eb89c8e50c88c3b2c4e5d44a7/src/runtime/object.cpp))
 - **Rust `Arc::into_inner`:** Iterative teardown pattern ([`std::sync::Arc::into_inner`](https://doc.rust-lang.org/std/sync/struct.Arc.html#method.into_inner))
 
 [chris-feedback]: https://forum.modular.com/t/companion-proposal-inductive-enums-and-structural-recursion/3570/15
-[fp]: https://github.com/Spellbound-Mojo/fp_mojo/tree/8d633f7ed600c2078adbbdc98aa829ccc8049718
-[protocols]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/src/fp/adt/protocols.mojo
-[indirect]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/src/fp/adt/indirect.mojo
-[data]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/src/fp/adt/data.mojo
-[reclaim]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/src/fp/adt/_reclaim.mojo
-[memo]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/src/fp/adt/_memo.mojo
-[algorithms]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/src/fp/adt/algorithms.mojo
-[engine]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/src/fp/matching/_engine.mojo
-[architecture]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/docs/content/architecture/matching.md
-[test-inductive]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/tests/runtime/test_inductive_protocol.mojo
-[test-errors]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/tests/runtime/test_match_errors.mojo
-[test-cleanup]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/tests/ownership/test_match_cleanup.mojo
-[test-dag-release]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/tests/ownership/test_node_dag_release.mojo
-[test-single]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/tests/runtime/test_match_single.mojo
-[test-tuples]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/tests/runtime/test_match_tuples.mojo
-[test-many]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/tests/runtime/test_match_many_clauses.mojo
-[compile-fail-dir]: https://github.com/Spellbound-Mojo/fp_mojo/tree/8d633f7ed600c2078adbbdc98aa829ccc8049718/tests/compile_fail
+[fp]: https://github.com/Spellbound-Mojo/fp_mojo/tree/60f19604b8548ae591ae37037ee568cea47ff1ec
+[protocols]: https://github.com/Spellbound-Mojo/fp_mojo/blob/60f19604b8548ae591ae37037ee568cea47ff1ec/src/fp/adt/protocols.mojo
+[indirect]: https://github.com/Spellbound-Mojo/fp_mojo/blob/60f19604b8548ae591ae37037ee568cea47ff1ec/src/fp/adt/indirect.mojo
+[data]: https://github.com/Spellbound-Mojo/fp_mojo/blob/60f19604b8548ae591ae37037ee568cea47ff1ec/src/fp/adt/data.mojo
+[reclaim]: https://github.com/Spellbound-Mojo/fp_mojo/blob/60f19604b8548ae591ae37037ee568cea47ff1ec/src/fp/adt/_reclaim.mojo
+[memo]: https://github.com/Spellbound-Mojo/fp_mojo/blob/60f19604b8548ae591ae37037ee568cea47ff1ec/src/fp/adt/_memo.mojo
+[algorithms]: https://github.com/Spellbound-Mojo/fp_mojo/blob/60f19604b8548ae591ae37037ee568cea47ff1ec/src/fp/adt/algorithms.mojo
+[engine]: https://github.com/Spellbound-Mojo/fp_mojo/blob/60f19604b8548ae591ae37037ee568cea47ff1ec/src/fp/matching/_engine.mojo
+[architecture]: https://github.com/Spellbound-Mojo/fp_mojo/blob/60f19604b8548ae591ae37037ee568cea47ff1ec/docs/content/architecture/matching.md
+[test-inductive]: https://github.com/Spellbound-Mojo/fp_mojo/blob/60f19604b8548ae591ae37037ee568cea47ff1ec/tests/runtime/test_inductive_protocol.mojo
+[test-errors]: https://github.com/Spellbound-Mojo/fp_mojo/blob/60f19604b8548ae591ae37037ee568cea47ff1ec/tests/runtime/test_match_errors.mojo
+[test-cleanup]: https://github.com/Spellbound-Mojo/fp_mojo/blob/60f19604b8548ae591ae37037ee568cea47ff1ec/tests/ownership/test_match_cleanup.mojo
+[test-dag-release]: https://github.com/Spellbound-Mojo/fp_mojo/blob/60f19604b8548ae591ae37037ee568cea47ff1ec/tests/ownership/test_node_dag_release.mojo
+[test-single]: https://github.com/Spellbound-Mojo/fp_mojo/blob/60f19604b8548ae591ae37037ee568cea47ff1ec/tests/runtime/test_match_single.mojo
+[test-tuples]: https://github.com/Spellbound-Mojo/fp_mojo/blob/60f19604b8548ae591ae37037ee568cea47ff1ec/tests/runtime/test_match_tuples.mojo
+[test-many]: https://github.com/Spellbound-Mojo/fp_mojo/blob/60f19604b8548ae591ae37037ee568cea47ff1ec/tests/runtime/test_match_many_clauses.mojo
+[compile-fail-dir]: https://github.com/Spellbound-Mojo/fp_mojo/tree/60f19604b8548ae591ae37037ee568cea47ff1ec/tests/compile_fail
