@@ -1,1379 +1,154 @@
 # Inductive Types and Structural Recursion
 
-**Status**: Draft. Companion to the [enums](enums.md) and
-[pattern matching](pattern-matching.md) proposals.
+**Status**: Draft proposal.
 
-Date: Oct 17, 2026
+Date: Nov 30, 2026
+
+After receiving [feedback][chris-feedback] on earlier versions of this proposal,
+we have adopted the library-first design described below. This builds on the
+[Enums for Mojo](enums.md) and [Mojo Pattern Matching](pattern-matching.md)
+proposals and complements them with a trait-and-reflection contract for
+recursive algebraic data types.
 
 ## Introduction
 
-Recursive data structures—such as abstract syntax trees (ASTs), intermediate
-representations (IRs), JSON documents, and computational graphs—are central to
-compiler engineering, symbolic mathematics, AI runtimes, and systems
-programming.
+Recursive algebraic data structures—abstract syntax trees, intermediate
+representations, JSON documents, and computational graphs—appear throughout
+compilers, symbolic math, and systems software. Ordinary enums in
+[`enums.md`](enums.md) store their payloads inline, so a case cannot directly
+contain the enum itself without a layer of indirection.
 
-In modern functional languages like **OCaml**, **Standard ML**, and **Lean 4**,
-algebraic inductive types and pattern-directed structural recursion are
-foundational. They allow developers to express complex data transformations
-declaratively and concisely, while shifting the burden of exhaustiveness and termination checks on compiler.
+Putting a recursive type behind an ordinary smart pointer supplies that
+indirection, but leaves three practical problems unsolved:
 
-Mainstream systems languages like C++ and Rust provide building blocks for
-recursive data. [Rust already has recursive algebraic enums][rust-recursive],
-but neither language connects recursive data to compiler-checked structural
-recursion. Developers choose explicit indirection (such as `std::unique_ptr`
-or `Box<T>`) and use hand-rolled worklists when native recursion would overflow
-on deep structures. Meanwhile, Python provides clean, high-level syntax, but
-lacks both native algebraic data types and checked structural recursion. Its
-call-stack limit is configurable through `sys.setrecursionlimit`, but raising
-that limit does not make deep recursion stack-safe.
+1. **Stack overflow on release.** Dropping a deeply nested tree or shared DAG
+   through recursive destructors grows the native call stack linearly with
+   depth.
+2. **Stack overflow on traversal.** Hand-written recursive visitors, folds, and
+   structural equality checks hit the same stack limit, while ad-hoc explicit
+   stacks have to be rewritten for each data type and algorithm.
+3. **Storage lock-in.** Different workloads legitimately want different
+   ownership policies: uniquely owned move-only trees, shared reference-counted
+   DAGs, compact tagged cells, or arena-backed trees. Hardcoding a single
+   representation forces every generic library to assume that layout.
 
-Mojo has a unique opportunity to unite the best of both paradigms:
+To solve all three without baking a single runtime into the compiler, this
+proposal factors recursive types into a small set of composable library
+abstractions built on Mojo's compile-time reflection, traits, and origin model:
 
-1. **The expressive power and mathematical rigor of modern functional
-   languages:** First-class inductive enums, pattern-directed recursion,
-   structural descent checking, and guaranteed exhaustiveness.
-2. **The performance, ownership model, and deterministic control of a systems
-   language:** Predictable memory layouts, explicit runtime costs, atomic
-   reference counting without a tracing GC, safe structural sharing, and
-   guaranteed stack-safe structural execution.
+- An **`InductiveUnion` trait** describing a closed recursive sum type without
+  prescribing its storage layout, copyability, or a parameterized functor layer.
+- **Recognizable child handles (`ChildHandle`)**—such as `Owned[T]`,
+  `Indirect[T]`, and `Node[F]`—marking semantic recursive child positions so
+  compile-time field reflection can discover them reliably.
+- **Immutable pointer access** via `ImmOrigin` borrows on both sum projection
+  and handle dereference, preventing mutation of shared storage through a
+  mutable handle variable.
+- **Reflection-based iterative worklist destruction**, shared across handle
+  types, so dropping deep chains and repeated-child DAGs uses constant native
+  stack space.
+- **Generic iterative libraries and library-controlled memoization** operating
+  over any conforming `InductiveUnion` (visitors, bottom-up folds, structural
+  equality, and opt-in DAG memoization), paired with an optional second tier
+  (`LayeredInductive` + `Data.Layer[R]`) when typed child-replacement folds or
+  persistent rewriting are needed.
 
-This proposal introduces a cohesive language design for recursive data in Mojo
-through two complementary features:
+Every piece of this design runs on Mojo 1.2 today without compiler changes and
+is validated in the [FP Mojo prototype][fp] (`8d633f7`). The only near-term
+language change needed to eliminate user boilerplate is immutable
+origin-preserving payload projection on `EnumLike` / `UnionLike`; optional
+syntax sugar such as `indirect` cases or `match recursive` can be considered
+independently later.
 
-1. **Inductive Enums (`inductive enum`):** Nominal algebraic sum types whose
-   payloads may contain recursive references to `Self` (directly, inside
-   payload structs, or within container types like `List[Self]` and
-   `Dict[K, Self]`). At runtime, inductive enums represent immutable, directed
-   acyclic graphs (DAGs) backed by atomic reference counting. They provide
-   cheap $O(1)$ copies through reference sharing, safe subtree reuse, and
-   guaranteed stack-safe iterative cleanup.
-2. **Structural Functions (`match recursive` and `recur`):** First-class
-   structural recursion designed specifically for inductive values. A function
-   ending in `match recursive` enables pattern arms to request child results
-   declaratively using the `recur` keyword. The compiler verifies that every
-   constructor is exhaustively covered, checks that recursive calls strictly
-   descend along structural sub-elements, and lowers execution onto an explicit
-   heap frame stack so that native stack usage for structural calls remains
-   strictly $O(1)$ regardless of data depth. Termination also requires each
-   activation to perform finite local work and issue finitely many child
-   requests.
+This proposal deliberately scopes itself to finite, acyclic inductive data and
+well-founded structural traversals. Coinductive streams, cyclic ownership
+graphs, dependent pattern matching, and general termination checking for
+arbitrary functions are out of scope.
 
-This proposal builds naturally upon Mojo's existing design—including the
-`EnumLike` trait, pattern matching, arm ordering, and guards. Derived operations
-(such as equality checkers, hashing, and printing) leverage the exact same
-stack-safe traversal mechanics as structural functions. A synthesized
-`Inductive` trait, proposed as a follow-up, would extend them to generic library
-code such as serializers and pretty-printers.
+## Design Overview: Two Tiers
 
-As a proof of concept, we have implemented and validated the core storage and
-traversal mechanisms in [FP Mojo][fp], an open-source functional programming
-library for Mojo 1.1. It runs the [first example](#a-first-example) on today's
-toolchain, and its tests verify iterative evaluation and stack-safe cleanup on
-graphs a million levels deep. [The FP Mojo Prototype](#the-fp-mojo-prototype)
-section introduces the library, shows the first example written with it, maps
-each part of this proposal to its library counterpart, and highlights where this
-native proposal builds upon that foundation.
+The design splits into two tiers so ordinary recursive types pay no extra
+ceremony, while types that need typed result-layer matching or persistent
+rewriting can opt into a one-layer family cleanly.
 
-> **Scope Note:** This proposal focuses specifically on finite inductive data
-> and well-founded structural computations over it. Coinductive infinite
-> streams, dependent pattern matching, and general-purpose termination provers
-> for arbitrary functions are outside the scope of this document.
+### Tier 1: Ordinary Recursive Sums (`InductiveUnion`)
 
-## A First Example
-
-To see how inductive enums and structural recursion feel in practice, consider a
-classic arithmetic expression tree containing numbers, additions, and
-conditional expressions:
+Any recursive sum storing its children behind a recognizable `ChildHandle`
+(`Owned[Self]` for unique move-only trees, or `Indirect[Self]` for shared DAGs)
+conforms to `InductiveUnion` directly:
 
 ```mojo
-inductive enum Expr:
-    case num(Int)
-    case add(Self, Self)
-    case if_else(Self, Self, Self)
-
-
-def evaluate(e: Expr) -> Int:
-    match recursive e:
-        case .num(value):
-            return value
-        case .add(recur left, recur right):
-            return left + right
-        case .if_else(recur condition, then_branch, else_branch):
-            if condition != 0:
-                return recur then_branch
-            return recur else_branch
-
-
-def simplify(e: Expr) -> Expr:
-    match recursive e:
-        case .add(recur .num(0), recur right):
-            return right
-        case recur rebuilt:
-            return rebuilt
-
-
-def main():
-    var zero = Expr.num(0)
-    var x = Expr.if_else(Expr.num(1), Expr.add(zero, Expr.num(5)), zero)
-    print(evaluate(x))            # 5
-    print(evaluate(simplify(x)))  # 5
-```
-
-*(Note: The native syntax shown above represents this proposal's proposed
-language design. The [FP Mojo prototype](#the-fp-mojo-prototype) runs
-[the same example](#the-first-example-in-fp-mojo) as a library on today's pinned
-Mojo toolchain.)*
-
-### How It Works
-
-- **Recursive Payloads with `Self`:** In the declaration of `Expr`, using `Self`
-  within a case payload designates a recursive position. In `main()`, assigning
-  `zero` twice within `x` does not duplicate memory; both branches share a
-  single reference-counted node.
-- **Eager vs. On-Demand Evaluation in `evaluate`:**
-  - In the `.add(recur left, recur right)` arm, `recur` appears directly inside
-    the pattern. This instructs the runtime to evaluate both child expressions
-    before executing the arm's body, binding `left` and `right` as computed
-    integers (`Int`).
-  - In the `.if_else(recur condition, then_branch, else_branch)` arm, only the
-    `condition` child is evaluated up front. The branches remain un-evaluated
-    `Expr` handles. In the arm body, `return recur then_branch` lazily descends
-    into only the branch selected by the runtime condition, completely skipping
-    the unused branch.
-- **Non-Destructive Rewriting in `simplify`:**
-  - The first arm of `simplify` evaluates both child expressions and matches the
-    left result against `.num(0)`. If matched, it simplifies `0 + right` by
-    returning `right`.
-  - If the first pattern does not match, execution falls through to the
-    catch-all arm: `case recur rebuilt`. This arm automatically collects the
-    recursively simplified child results and rebuilds the node. Importantly, if
-    neither child changed during simplification, `rebuilt` returns the
-    *original* immutable node handle without allocating any new memory.
-  - Because `case recur rebuilt` covers all remaining constructors, the compiler
-    verifies that `simplify` is fully exhaustive.
-
-## Inductive Enums
-
-### Declaration and Syntax
-
-In Mojo, standard enums (as proposed in [`enums.md`](enums.md)) define closed
-sum types where each case may carry an independent payload. However, standard
-enums require a statically bounded size at compile time, meaning a case cannot
-directly contain the enum itself.
-
-An `inductive enum` lifts this restriction. It declares a nominal algebraic type
-whose cases may reference the enclosing enum at designated **recursive
-positions**:
-
-```mojo
-inductive enum Expr:
-    case num(Int)
-    case add(Self, Self)
-    case if_else(Self, Self, Self)
-```
-
-Within an inductive enum declaration, recursive positions may appear:
-
-1. **Directly in case payloads or tuples:** e.g., `case add(Self, Self)`.
-2. **As fields within a payload struct:** e.g., `case add(Add[Self])`.
-3. **Inside standard child containers:** e.g., `List[Self]`, `Optional[Self]`,
-   or values of `Dict[K, Self]` (see
-   [Describing Children](#describing-children)).
-
-To preserve structural integrity and enable the compiler to verify termination,
-the enum's own type (written either as `Self` or by its nominal name) may *only*
-appear in these validated positions. The same rule applies to other members of
-an [inductive group](#mutual-recursion-inductive-groups).
-
-> **Safety Invariant: Strictly Verified Containment**  
-> The compiler inspects all payload fields after substituting generic
-> parameters. It explicitly rejects recursive occurrences hidden behind raw
-> pointers, inside function types, or within uninspected collections. Allowing
-> opaque references would break the compiler's ability to prove acyclicity,
-> track structural descent, or orchestrate stack-safe deallocation.
->
-> Furthermore, `Self` represents the enum instantiated with its identical
-> generic parameters. Non-regular recursion (where a generic type recursively
-> contains a different instantiation of itself, such as `struct Tree[T]`
-> containing `Tree[List[T]]`) is prohibited in v1.
-
-By default, an inductive enum is closed: its set of cases is fixed. A library
-can instead declare an inductive enum *open*, so that adding a case later is not
-a breaking change. Like other enums, an inductive enum may declare comptime
-values in its body; declaring the `_enum_is_exhaustive` member that the
-[pattern matching proposal](pattern-matching.md) defines for `EnumLike` types
-overrides the synthesized default:
-
-```mojo
-inductive enum OpenExpr:
-    comptime _enum_is_exhaustive = False
-
-    case num(Int)
-    case add(Self, Self)
-```
-
-Structural functions outside the declaring module must then include a catch-all
-arm (see [Exhaustiveness Checking](#exhaustiveness-checking)).
-
-#### Composing with Named Payload Structs
-
-For complex ASTs, tuple payloads can quickly become unwieldy. Developers can use
-standard generic structs to provide named fields, methods, and trait
-conformances, as [suggested in the forum discussion][composition-discussion]:
-
-```mojo
-@fieldwise_init
-struct Add[R: Movable & Deinitable](Movable):
-    var left: Self.R
-    var right: Self.R
+from fp.adt import Cases, FoldHandler, InductiveUnion, Owned, Value, bottom_up_fold
 
 
 @fieldwise_init
-struct If[R: Movable & Deinitable](Movable):
-    var condition: Self.R
-    var then_branch: Self.R
-    var else_branch: Self.R
+struct Lit(Movable, Equatable):
+    var value: Int
 
 
-inductive enum NamedExpr:
-    case num(Int)
-    case add(Add[Self])
-    case if_else(If[Self])
-```
+@fieldwise_init
+struct Add(Movable):
+    var left: Owned[Expr]
+    var right: Owned[Expr]
 
-Here, `Add` and `If` are regular Mojo structs. After generic parameter
-substitution, the compiler identifies the recursive positions within `left`,
-`right`, `condition`, `then_branch`, and `else_branch`. Pattern matching then
-destructures them naturally:
 
-```mojo
-case .add(Add(left=recur left, right=recur right)):
-    return left + right
-```
+struct Expr(InductiveUnion, Movable):
+    comptime Cases = Cases[Lit, Add]
+    comptime Child = Owned[Expr]
+    var _value: Self.Cases.Subject
 
-[Named case fields][named-fields-discussion] from the forum discussion would be
-an alternative spelling for the same concept, and remain fully compatible with
-this proposal.
+    @implicit
+    def __init__(out self, var v: Lit):
+        self._value = Self.Cases.make[0](v^)
 
-#### Destructor Restrictions on Payloads
+    @implicit
+    def __init__(out self, var v: Add):
+        self._value = Self.Cases.make[1](v^)
 
-To guarantee stack safety during cleanup, inductive types impose two
-straightforward rules on payload types:
+    def tag(self) -> Int:
+        return Self.Cases.tag(self._value)
 
-1. **No custom destructors on recursive structs:** A struct containing recursive
-   positions cannot define its own `__deinit__`. When an inductive node is
-   destroyed, the runtime must extract its child handles into an iterative
-   worklist *before* releasing the rest of the payload. Payload types without
-   recursive positions may define their own destructors normally.
-2. **Payloads must allow implicit destruction:** A linear type marked
-   `@explicit_destroy` cannot be stored in an inductive enum. Because inductive
-   nodes are shared via reference counting, payloads are destroyed implicitly
-   whenever the final handle goes out of scope.
+    def get[o: ImmOrigin, //, i: Int](ref[o] self) -> ref[o] Self.Cases.Case[i]:
+        return Self.Cases.project[i](self)
 
-These rules bound stack use for structural release. Non-recursive payload
-destructors retain their ordinary behavior and may use the native stack.
 
-### Values, Representation, and Construction
+@fieldwise_init
+struct Eval(FoldHandler, Movable):
+    comptime Result = Int
 
-At the machine level, an inductive enum value is a lightweight, pointer-sized
-**handle** to an immutable heap-allocated node. The node header stores the
-active case tag, an atomic reference count, and the case payload.
-
-Constructing an inductive value uses the synthesized static factory methods of
-standard enums:
-
-```mojo
-var leaf = Expr.num(2)
-var sum = Expr.add(leaf, leaf)  # Both child slots point to the exact same node
-```
-
-#### Value Semantics and Copying
-
-In functional languages like OCaml and Lean, data structures are persistent and
-immutable by default. Mojo marries this mental model with explicit ownership
-semantics:
-
-- **Cheap $O(1)$ Copies:** Every inductive enum is `ImplicitlyCopyable`.
-  Copying an inductive handle simply copies a pointer and performs an atomic
-  reference count increment.
-- **Payloads Are Not Duplicated:** Copying a handle never clones the underlying
-  payload. Consequently, types that are only `Movable` (or expensive to
-  duplicate) can be stored in inductive nodes without being cloned. Sharing
-  across threads still requires thread-safe payloads, and atomic count updates
-  have a runtime cost.
-- **Copying Payloads Out:** Extracting or cloning a payload *out* of a node
-  requires that payload type to conform to `Copyable`.
-- **Rebuilding Requirements:** If a child changes during
-  [rebuilding](#rewriting-and-tree-transformations), the newly constructed
-  parent requires copies of the other payload fields (as the old parent may
-  still be shared elsewhere). Those fields must therefore be `Copyable`, even
-  when the rewriting function owns its handle.
-
-#### Immutability and Persistent Updates
-
-Inductive nodes are strictly immutable once initialized. A variable holding an
-inductive value can be reassigned, but the underlying node data never changes:
-
-```mojo
-var e = Expr.num(0)
-e = Expr.add(e, Expr.num(1))  # Creates a new parent node; the original leaf remains shared
-```
-
-Transforming or "updating" a tree follows the standard functional paradigm: new
-nodes are constructed along the path of modification (the spine), while all
-unmodified subtrees are shared by reference.
-
-As with other immutable references in Mojo, shallow immutability does not freeze
-external mutable state referenced through a non-recursive payload (such as an
-interior pointer or reference cell). The case, stored fields, and child links do
-stay fixed. [Child containers](#describing-children) must keep those links
-unchanged for the node's entire lifetime. This distinction also affects
-[hashing](#derived-operations): an external payload's hash can mutate even
-though the enclosing node is immutable.
-
-#### Identity vs. Equality
-
-- **`e1 is e2` (Identity):** Evaluates whether two handles point to the exact
-  same heap node in $O(1)$ time. A handle and its direct copies always share
-  identity.
-- **`e1 == e2` (Structural Equality):** Performs a deep structural comparison
-  across the entire subtree.
-
-Whether two separately constructed identical values share the same node is
-unspecified. This leaves implementations free to deduplicate unit cases (cases
-without payloads). Inline leaves would need to preserve the same observable
-identity and payload-access rules, as discussed under optimization
-opportunities.
-
-### Sharing, Acyclicity, and Stack-Safe Deallocation
-
-In compiler IRs and symbolic computation, structural sharing is critical. For
-example, starting with a base variable `x` and constructing `Expr.add(x, x)`
-repeatedly 60 times creates a directed acyclic graph (DAG) of exactly **61
-nodes**. In a naive tree representation that forbids sharing (such as unique
-`Box<T>` in Rust or `std::unique_ptr` in C++), expanding this value would
-duplicate nodes exponentially, requiring $2^{61}-1$ nodes (tens of exabytes of
-memory).
-
-```text
-        add (Node 60)
-       /   \
-      +-----+
-         |
-        add (Node 59)
-       /   \
-      +-----+
-         :
-        add (Node 1)
-       /   \
-      +-----+
-         |
-      num(1) (Node 0)
-```
-
-Inductive enums preserve shared DAG structure while maintaining safety:
-
-#### 1. Guaranteed Acyclicity
-
-Because an inductive node can only be constructed from child handles that
-*already exist*, and because nodes are strictly immutable once created,
-**inductive links can never form cycles**. The graph is guaranteed to be a
-finite, directed acyclic graph (DAG).
-
-*(Note: While inductive links are mathematically acyclic, opaque external
-payloads—such as a mutable cell or a `PythonObject` updated after construction
-to refer back to the node—could theoretically introduce cycles. Such cycles
-would leak memory identically to circular `ArcPointer` references today, but
-cannot corrupt structural traversals.)*
-
-#### 2. Stack-Safe Iterative Deallocation
-
-In standard systems programming, dropping a deeply nested recursive structure
-can trigger a cascading chain of recursive `__deinit__` calls. An AST or JSON
-structure 50,000 levels deep can overflow the call stack upon release, depending
-on frame size and the available stack.
-
-To eliminate this class of crashes, inductive enums use **iterative worklist
-deallocation**:
-
-1. When a handle goes out of scope and decrements a node's reference count to
-   zero, the runtime does *not* recursively invoke destructors down the call
-   stack.
-2. Instead, all of the node's immediate child handles are moved onto a
-   thread-local pending deallocation list before the remaining payload is
-   destroyed and the node's memory is reclaimed.
-3. The runtime processes this worklist iteratively in a flat loop:
-   - If a child's reference count decrements to zero, its children are queued
-     onto the worklist before its remaining payload is destroyed and its memory
-     is reclaimed.
-   - If a child is still shared elsewhere, its count is decremented and it is
-     removed from the worklist.
-4. For mutually recursive inductive groups, a single worklist handles nodes
-   across all member types seamlessly.
-
-The prototype's [`Node.__deinit__`][data] demonstrates iterative release, and
-its [cleanup tests][cleanup] successfully drop trees a million levels deep.
-
-Iterative release may alter the destruction order across siblings and subtrees:
-a node's payload is destroyed before its children are released, but the relative
-order among separate subtrees is unspecified.
-
-### Cost Model and Optimization Opportunities
-
-Inductive enums establish a transparent, predictable cost model:
-
-| Operation                 | Complexity                             | Implementation Details                                           |
-|:--------------------------|:---------------------------------------|:-----------------------------------------------------------------|
-| **Construct Node**        | $O(1)$, excluding payload construction | One heap allocation + header initialization (tag & refcount)     |
-| **Copy Handle**           | $O(1)$                                 | Single pointer copy + atomic reference count increment           |
-| **Move or Borrow Handle** | $O(1)$                                 | No refcount modification                                         |
-| **Inspect Borrowed Node** | $O(1)$                                 | Direct pointer dereference (no refcount modification)            |
-| **Release Handle**        | $O(1)$ plus reclamation                | Atomic decrement; if zero, node enters iterative worklist        |
-| **Structural Hash**       | $O(V + E + H)$                         | Visits unique nodes and child slots; $H$ is payload hashing cost |
-
-Here, $V$ counts distinct nodes and $E$ counts child slots, including repeated
-references to the same node. Reclamation visits each released node and its child
-slots once, plus the cost of destroying non-recursive payloads.
-
-Releasing a parent decrements every child handle it stores. If two fields point
-to the same shared child, both references are decremented, though the child's
-memory is freed at most once.
-
-#### Compiler & Runtime Optimizations
-
-The language specifies the formal semantics rather than a rigid allocator.
-Implementations are free to adopt proven functional-systems optimizations:
-
-- **Trivial Leaf Inlining (Future Work):** Small payloads could be encoded
-  inside the handle word when both the payload and tag fit; full-width integers
-  may still require boxing. The initial representation keeps leaves in heap
-  nodes. Inlining needs rules that preserve node identity and borrowed payload
-  access before it can replace that representation.
-- **Node Pooling:** Allocating nodes from per-type slab allocators with
-  thread-local free lists, drastically reducing allocator latency.
-- **Uniqueness Detection and In-Place Reuse (Perceus / Lean 4):** When a
-  structural transformation owns an input handle (`var e: Expr`) with a
-  reference count of 1, there are no other owning handles. Storage reuse also
-  requires the compiler to establish that no live borrow or later use needs the
-  original contents, under the
-  [owned-subject rules](#owned-subjects-var-e-expr). The runtime can then reuse
-  the existing memory buffer in place. This combines functional purity with the
-  performance of imperative in-place updates (as demonstrated by Koka's
-  [*Perceus*][perceus] and Lean 4's [*Counting Immutable Beans*][beans]).
-- **Thread-Local Elision:** When the implementation can establish that a node is
-  reachable only from the current thread, atomic operations on that node can be
-  relaxed to non-atomic increments and decrements. Escape analysis of a single
-  value is not enough: a value built on one thread may point to child nodes that
-  other threads also hold, so the property must hold for every node whose count
-  is updated. Lean 4 tracks this at runtime by marking every object reachable
-  from a value when the value is shared with another thread, and uses atomic
-  counts only for marked objects.
-
-Atomic reference counts ensure handles can be safely copied and dropped across
-multiple threads. Concurrent reads of shared payloads depend on the
-thread-safety of the payload types, as with any shared Mojo value. Inductive
-values are not supported inside GPU kernels in v1.
-
-### Integration with `EnumLike` and Pattern Matching
-
-The compiler synthesizes an `EnumLike` conformance for every inductive enum,
-matching standard enums. The active case's payload resides within its heap node,
-so `_unsafe_get_enum_payload` returns a reference into the node with the origin
-of the handle.
-
-Because inductive nodes are shared and immutable, reading an active payload must
-always yield an *immutable* reference:
-
-- In the `EnumLike` trait, we introduce a compile-time trait member:
-
-  ```mojo
-  comptime _enum_payloads_are_mutable: Bool = True
-  ```
-
-- The default preserves ordinary enums' existing mutability rules. Inductive
-  enums explicitly set this to `False`. Payload projection must then return an
-  immutable reference even for a mutable handle, including in generic
-  `EnumLike` code and `ref` patterns, preventing mutations that would violate
-  sharing invariants.
-
-This requires changing the signature of `_unsafe_get_enum_payload` in the
-[enums proposal](enums.md): its result is currently `ref[self]`, which is
-mutable whenever the handle is. Its result origin must instead be the handle's
-origin, made immutable when `_enum_payloads_are_mutable` is `False`, so that
-generic `EnumLike` code receives an immutable reference from the signature
-alone. The FIXME on that method already calls for a different origin; the two
-changes could be made together.
-
-Standard pattern matching (`match`, `if case`, `while case`) works out of the
-box for shallow inspection:
-
-```mojo
-match e:
-    case .add(.num(0), right):
-        use(right)
-    case _:
-        pass
-```
-
-In standard `match` statements, pattern matching inspects stored handles without
-triggering recursive evaluation. Recursive computation is requested explicitly
-via `match recursive` and `recur`.
-
-### Compile-Time Evaluation (`comptime`)
-
-An expression graph constructed at compile time can be used to specialize a
-kernel, perform constant folding, or drive code generation. Inductive values are
-well suited for this, but runtime handles (which have node identity and
-reference counts) differ from static compile-time parameters:
-
-For compile-time evaluation, we propose:
-
-- Inductive values can be constructed, matched, and passed to structural
-  functions in compile-time code, wherever the compile-time interpreter
-  supports heap allocation.
-- In v1, they cannot be used as static parameters of types or functions, and
-  values built at compile time cannot be materialized directly into runtime
-  memory without explicit serializing/deserializing logic.
-- Hashing works at compile time as it does at runtime: no digests are stored,
-  and the result depends only on the value and the hasher the caller supplies.
-  These values do not cross into runtime.
-
-## Choosing a Storage Strategy
-
-Any recursive type requires a layer of indirection: an `Expr` cannot embed two
-`Expr` values inline without having infinite size. We chose shared,
-reference-counted nodes so that programs can cheaply maintain multiple versions
-of a data structure, share identical subtrees, and reclaim nodes the instant
-they become unreachable.
-
-Other memory representations—such as unique owned boxes or region arenas—excel
-in specific domains. They could also support checked descent and iterative
-traversal, but carry different ownership trade-offs:
-
-| Property             | Owned Box (`OwnedPointer[T]`)   | Shared Atomic Refcounting       | Region Arena                 |
-|:---------------------|:--------------------------------|:--------------------------------|:-----------------------------|
-| **Construct Node**   | Allocate heap buffer            | Allocate buffer + init refcount | Bump-allocate in region      |
-| **Copy Value**       | Deep clone (if payloads permit) | Pointer copy + atomic increment | Copy pointer                 |
-| **Borrow Node**      | Zero overhead                   | Zero overhead                   | Zero overhead                |
-| **Release Storage**  | Free each node individually     | Decrement; free when zero       | Reclaim entire arena at once |
-| **Subtree Sharing**  | Forbidden (strictly unique)     | Yes (arbitrary DAG sharing)     | Yes (within arena lifetime)  |
-| **Lifetime in Type** | None                            | None                            | Region origin parameter      |
-
-### Owned Box
-
-In an owned box model (comparable to Rust's `Box<T>` or C++'s
-`std::unique_ptr`), every child node is strictly unique. This eliminates
-reference counting overheads and allows in-place mutation without uniqueness
-checks. It works well for purely linear trees that are consumed or transformed
-destructively without preserving earlier versions.
-
-However, strict ownership forbids structural sharing. As illustrated earlier,
-constructing `Expr.add(x, x)` 60 times requires 61 nodes in a shared DAG, but
-would demand $2^{61}-1$ nodes in an owned box tree. Deeply cloning an owned tree
-requires copying every payload along the tree. Shared nodes allow programs to
-retain intermediate revisions and share common sub-expressions with zero copy
-overhead.
-
-### Region Arena
-
-An arena allocates nodes consecutively within a pre-allocated memory chunk using
-fast pointer bumps, and reclaims all allocated memory simultaneously when the
-arena itself is destroyed. Handles carry the arena's origin parameter, allowing
-the compiler to verify that handles do not outlive the arena. Sharing requires
-no reference counts.
-
-This model is ideal for phase-oriented workloads—such as parsing an entire AST,
-performing a compiler pass, and then discarding the entire AST at once.
-
-However, if a long-lived application maintains evolving versions of a tree in an
-arena, dead nodes cannot be freed individually; they remain allocated until the
-entire arena is released, so occupied memory grows without bound. Freeing a
-single node requires knowing that it is dead, and with sharing that depends on
-runtime data: it requires either tracing from roots, which is garbage
-collection, or counting references, which is the shared strategy below with a
-different allocator. Region inference does not remove the problem: the ML Kit
-compiler inferred regions for every allocation and still had to add a garbage
-collector ([Hallenberg, Elsman, and Tofte][mlkit]).
-
-Mojo does not use garbage collection, and a production system cannot let
-occupied memory grow without bound. We therefore rejected arenas, along with the
-region origins they would add to every type that holds an inductive value.
-
-### Shared Nodes with Atomic Reference Counts
-
-Shared, reference-counted nodes provide the ideal default for general-purpose
-inductive data:
-
-- Copying a handle is $O(1)$.
-- Borrowing incurs zero reference count updates.
-- Keeping a subtree alive requires an increment only at its root.
-- Values can freely outlive the lexical scope in which they were constructed.
-
-While atomic operations incur modest overhead, compiler optimizations (inline
-leaves, node pools, thread-local elision, and Perceus-style in-place reuse)
-substantially mitigate these costs.
-
-The [FP Mojo prototype][fp] validates this model, maintaining 60 levels of DAG
-sharing in 61 nodes and safely reclaiming structures a million levels deep.
-
-## Why Not a Library Box?
-
-The companion enums proposal and the [forum discussion][storage-discussion]
-suggest that recursive cases could be deferred and represented via a library box
-such as `HeapBox[Self]`. While a library box
-provides the necessary memory indirection, it cannot solve the core systems and
-language problems on its own:
-
-1. **Stack Overflow on Deallocation:** A standard `HeapBox` destructor
-   recursively frees its boxed child. On deep trees, dropping an instance blows
-   the native stack. Preventing this requires custom iterative deallocation
-   integrated into the type's drop logic.
-2. **Loss of Structural Sharing:** A uniquely owned `HeapBox` cannot share
-   subtrees between two owning parents.
-3. **Lack of Termination and Descent Checking:** While a box can expose its
-   contents to shallow pattern matching, the compiler cannot verify that a
-   recursive function strictly descends along structural child paths. Without
-   language-level knowledge of inductive positions, the compiler cannot prove
-   termination or lower traversals onto an explicit heap stack.
-
-FP Mojo demonstrates that while shared nodes, coverage analysis, and explicit
-stack execution *can* be implemented in a library, doing so requires verbose
-metaprogramming: clause limits, copying payload fields into lambda arguments,
-and slow compilation times. Native language support allows structural
-computations to use Mojo's pattern matching, ownership rules, and borrow checker
-directly, backed by robust compiler diagnostics.
-
-## Describing Children
-
-The `EnumLike` trait describes an enum's cases and payload types. Structural
-recursion also requires knowing *where* recursive children reside within those
-payloads. For each recursive position, the compiler computes and records a path
-through the payload fields leading to a child or child container.
-
-### Child Containers
-
-A **child container** holds an ordered collection of recursive child slots. Once
-embedded in an inductive node, neither the slots nor their handles may be
-mutated, even through an alias. Two slots may point to the same child node, but
-each slot is visited exactly once during traversal.
-
-To participate in structural recursion, a container must expose four primitive
-capabilities to the compiler:
-
-1. **Borrow Iteration:** Visit child handles by immutable reference in order.
-2. **Result Mapping:** Construct a container of the identical shape holding
-   computed child results (e.g., executing `recur items` on a `List[Self]`
-   field yields a `List[R]`).
-3. **Rebuilding:** Reconstruct the container from transformed child handles
-   (used by `case recur rebuilt`).
-4. **Destructive Worklist Extraction:** Relinquish child handles via move in
-   order, enabling the iterative deallocation worklist to drain children
-   without invoking recursive destructors.
-
-Initially, `List`, `Optional`, and `Dict` provide these operations through a
-built-in interface known to the compiler (not a public trait):
-
-```mojo
-inductive enum Json:
-    case null
-    case boolean(Bool)
-    case number(Float64)
-    case string(String)
-    case array(List[Self])
-    case object(Dict[String, Self])
-```
-
-Mapping results across a `Dict[K, Self]` preserves its keys, so `K` must conform
-to `Copyable` (in addition to standard dictionary key constraints). Rebuilding
-any container similarly requires that non-recursive elements be `Copyable`.
-
-User-defined child containers are deferred until future work can establish
-formal verification or safe trait contracts ensuring that custom containers
-cannot mutate aliased children or enter infinite enumeration loops.
-
-### The `Inductive` Trait and Generic Code
-
-In v1, the subject of `match recursive` must have a concrete inductive enum
-type, possibly generic (such as `Tree[T]`). Generic library code over *any*
-inductive enum, such as a serializer or a pretty-printer, can reflect over
-`EnumLike`, but it must recurse natively and does not receive the stack-safety
-guarantee; only the derived operations do. The matching proposal cannot match
-over a generic `EnumLike` type yet either, because case analysis is performed by
-the parser.
-
-As a follow-up, the compiler could synthesize an `Inductive` conformance for
-every inductive enum. Extending `EnumLike`, `Inductive` would expose the
-structural reflection needed to inspect child paths, iterate over child
-containers, and rebuild nodes. Structural functions could then operate over
-generic type parameters constrained by `T: Inductive`:
-
-- Generic library algorithms (such as serializers, tree visualizers, or generic
-  rewriters) would gain access to the same checked, stack-safe traversal
-  mechanics as derived operations.
-- When generic code accesses a child through an `Inductive` path, the compiler
-  would preserve the proof of structural descent, allowing generic arms to
-  invoke `recur` safely.
-- Generic code would handle unknown constructors via a catch-all arm (`case _`
-  or `case recur node`). To use `case recur node`, the generic function would
-  require that retained payload fields are `Copyable`.
-
-Specifying this trait requires settling its members, how generic code types
-`recur` on children of other members of an inductive group, and how the
-conformance is reserved to the compiler: handwritten implementations cannot
-assert the finite structure and strict child relationships it guarantees.
-
-## Structural Functions
-
-### Form and Syntax
-
-A **structural function** is a function whose final statement is
-`match recursive` over one of its parameters, termed the **subject**:
-
-```text
-def name(subject: Type, other: Arg, ...) -> Result:
-    # optional statements, run once per node
-    match recursive subject:
-        case pattern:
-            ...
-            return result_for_this_node
-```
-
-The subject must have a concrete inductive enum type, possibly generic (see
-[Generic Code](#the-inductive-trait-and-generic-code)). It is borrowed by
-default, unless declared `var` (see
-[Owned Subjects](#owned-subjects-var-e-expr)). Additional parameters are treated
-as **per-node arguments**.
-
-Inside a structural function:
-
-- Each `case` arm computes a result for the active node.
-- At the outermost call, `return` yields the function's final result.
-- Within a recursive invocation, `return` supplies the value for that child
-  request.
-- Structural functions return values, not references.
-- `recur` is a reserved keyword indicating a compiler-checked structural call.
-
-Methods on inductive enums can be structural functions by matching over `self`.
-Inside the method, `recur child` invokes the identical method on the child:
-
-```mojo
-inductive enum Expr:
-    case num(Int)
-    case add(Self, Self)
-    case if_else(Self, Self, Self)
-
-    def size(self) -> Int:
-        match recursive self:
-            case .num(_):
-                return 1
-            case .add(recur left, recur right):
-                return 1 + left + right
-            case .if_else(recur c, recur t, recur f):
-                return 1 + c + t + f
-```
-
-### Requesting Results in Patterns
-
-Placing `recur` before a child position in a pattern requests that the child be
-recursively evaluated with the current per-node arguments. The subsequent
-pattern matches against the computed result:
-
-| Pattern Syntax                | Matches or Binds                                     |
-|:------------------------------|:-----------------------------------------------------|
-| `child`                       | The un-evaluated child handle (borrowed)             |
-| `recur child`                 | The computed child result (borrowed)                 |
-| `recur var child`             | The computed child result (owned by the arm body)    |
-| `recur .num(0)`               | Matches the computed result against a nested pattern |
-| `recur items` on `List[Self]` | A `List[R]` of computed results, one per element     |
-
-#### Arm Matching Pipeline
-
-To maximize performance, pattern matching evaluates child requests lazily and
-in a strictly defined sequence:
-
-1. **Constructor & Stored Value Tests:** The case tag and any patterns
-   matching stored values are tested *before* requesting any child evaluations
-   for this arm.
-2. **Child Evaluation:** Requested children are evaluated in payload field order
-   (and element order within child containers).
-3. **Result Pattern Matching:** Patterns on computed results (such as
-   `recur .num(0)`) are tested.
-4. **Guard Execution:** If present, the arm's `if guard` expression executes.
-
-If step 1, 3, or 4 fails, execution falls through to the next arm. The runtime
-caches any child results already computed for this node; subsequent arms reuse
-these cached results without re-evaluating the children.
-
-Nested patterns can request deeper descendants directly:
-`case .add(.add(recur a, recur b), recur c)`.
-
-Guards borrow computed results and cannot contain `recur`. An arm body can take
-full ownership of a computed result using `recur var`.
-
-### Recursion in Arm Bodies
-
-`recur` may also be invoked as an expression directly within an arm body or
-loop. This enables on-demand, short-circuiting traversals:
-
-```mojo
-inductive enum Tree:
-    case leaf(Int)
-    case node(List[Self])
-
-
-def first_negative(t: Tree) -> Optional[Int]:
-    match recursive t:
-        case .leaf(value):
-            if value < 0:
-                return value
-            return None
-        case .node(children):
-            for child in children:
-                var found = recur child
-                if found:
-                    return found
-            return None
-```
-
-Here, traversal terminates at the first negative leaf encountered. The compiler
-lowers the arm by splitting execution at each `recur` expression—analogous to
-how coroutines are split at suspension points—preserving live local variables in
-the node's explicit stack frame. `recur` cannot be used inside nested functions
-or closures.
-
-### Per-Node Arguments
-
-Calling `recur child` passes the function's per-node arguments down unmodified.
-To pass updated arguments (e.g., maintaining an environment in an interpreter),
-invoke the structural function explicitly:
-
-```mojo
-inductive enum Env:
-    case empty
-    case bind(String, Int, Self)
-
-
-inductive enum Term:
-    case num(Int)
-    case variable(String)
-    case add(Self, Self)
-    case let_in(String, Self, Self)
-
-
-def lookup(env: Env, name: String) raises -> Int:
-    match recursive env:
-        case .empty:
-            raise Error("unbound variable: " + name)
-        case .bind(bound_name, value, rest):
-            if bound_name == name:
-                return value
-            return recur rest
-
-
-def evaluate(t: Term, env: Env) raises -> Int:
-    match recursive t:
-        case .num(value):
-            return value
-        case .variable(name):
-            return lookup(env, name)
-        case .add(recur left, recur right):
-            return left + right
-        case .let_in(name, recur bound, body):
-            return recur evaluate(body, Env.bind(name.copy(), bound, env))
-```
-
-In `.let_in`, `recur bound` evaluates the binding expression in the current
-environment. The explicit call `recur evaluate(...)` descends into the body with
-the extended environment. The first argument to the explicit call must be a
-proven structural child of the subject. The call may also name a different
-structural function, such as `recur depth(child)` inside `evaluate`; all
-structural functions that reach one another through `recur` share a single
-explicit stack.
-
-### Continuations and Tail Calls
-
-When an arm executes `return recur x`, the result of `x` directly becomes the
-result of the current node. The compiler detects this tail call and replaces the
-current frame on the explicit stack, provided no active cleanups, borrows, or
-exception handlers depend on it.
-
-This ensures that linear chains of continuations operate in $O(1)$ frame space
-(as demonstrated in `lookup` above). If an enclosing `try` block or live borrow
-requires the frame to remain active, the frame is retained on the explicit
-stack—which still avoids consuming native call stack frames.
-
-### Mutual Recursion (Inductive Groups)
-
-Compilers and abstract syntax trees frequently involve mutually recursive types:
-for example, statements contain expressions, while expressions contain
-statements (such as blocks or lambdas). Inductive enums that reference each
-other form an **inductive group**. All members of a group must be declared
-within the same module.
-
-```mojo
-inductive enum Expression:
-    case num(Int)
-    case add(Self, Self)
-    case block(List[Statement], Self)
-
-
-inductive enum Statement:
-    case show(Expression)
-    case seq(Self, Self)
-
-
-def count_numbers(e: Expression) -> Int:
-    match recursive e:
-        case .num(_):
-            return 1
-        case .add(recur left, recur right):
-            return left + right
-        case .block(recur counts, recur result):
-            var total = result
-            for count in counts:
-                total += count
-            return total
-
-
-def count_numbers(s: Statement) -> Int:
-    match recursive s:
-        case .show(recur count):
-            return count
-        case .seq(recur first, recur second):
-            return first + second
-```
-
-A structural function over an inductive group is defined using function
-overloads for each member type. The overloads share the same name and per-node
-arguments:
-
-- Invoking `recur x` automatically dispatches to the overload corresponding to
-  `x`'s type.
-- In `.block(recur counts, recur result)`, `counts` is a `List[Int]` produced by
-  the `Statement` overload, while `result` is produced by the `Expression`
-  overload.
-- Every member type that a bare `recur` reaches must have an overload; a
-  missing overload is a compile-time error.
-- Overloads in a group share a single explicit stack and descent checker.
-- [`memo`](#memoization-match-recursive-memo) is declared per overload. Each
-  memoized overload keeps its own table, and a group may mix memoized and
-  unmemoized overloads.
-
-### Memoization (`match recursive memo`)
-
-By default, reaching a shared DAG node via multiple paths evaluates it multiple
-times. On a densely shared graph (such as the 61-node tree with $2^{61}-1$
-paths), naive traversal results in exponential execution time.
-
-Declaring a function with `match recursive memo` ensures that each distinct node
-is evaluated at most once per outermost call, with subsequent requests reusing
-the cached result:
-
-```mojo
-def count_leaves(e: Expr) -> Int:
-    match recursive memo e:
-        case .num(_):
-            return 1
-        case .add(recur left, recur right):
-            return left + right
-        case .if_else(recur c, recur t, recur f):
-            return c + t + f
+    def fold[C: Value](mut self, ref payload: C, children: Span[Int, _]) -> Int:
+        comptime if C == Lit:
+            return rebind[Lit](payload).value
+        return children[0] + children[1]
 
 
 def main():
-    var x = Expr.num(1)
-    for _ in range(60):
-        x = Expr.add(x, x)
-    print(count_leaves(x))  # 1152921504606846976, computed in 61 arm runs!
+    var tree = Expr(Add(Owned(Expr(Lit(20))), Owned(Expr(Lit(22)))))
+    print(bottom_up_fold(tree, Eval()))  # 42
 ```
 
-#### Memoization Rules
-
-1. **Identity-Keyed:** Results are keyed strictly by node pointer identity
-   (`is`). No payload hashing is performed.
-2. **`Copyable` Results:** Because a cached result may be returned to multiple
-   parents, the function's return type must conform to `Copyable`.
-3. **Fixed Arguments:** All `recur` calls to the memoized function must pass its
-   per-node arguments unmodified, as arguments are not part of the memo key.
-4. **Borrowed Subject:** Memoized functions require a borrowed subject.
-5. **Errors Are Not Cached:** If an evaluation raises an error, the error is not
-   cached; subsequent requests will re-attempt evaluation.
-
-### Rewriting and Tree Transformations
-
-Bottom-up tree rewriting is expressed via the catch-all pattern
-`case recur rebuilt`:
-
-```mojo
-def simplify(e: Expr) -> Expr:
-    match recursive e:
-        case .add(recur .num(0), recur right):
-            return right
-        case recur rebuilt:
-            return rebuilt
-```
-
-`case recur rebuilt` requests the recursive results of all children and binds
-`rebuilt` to the reconstructed parent node. This form requires the function to
-return its subject's inductive type, so child results fit the original recursive
-slots. For a mutually recursive group, each participating overload must return
-its own subject type.
-
-#### Identity Preservation
-
-If every child result evaluates to the exact same node handle as the original
-child (`result is original`), the runtime avoids allocation and binds `rebuilt`
-directly to the *original* parent node. This preserves existing structural
-sharing across unchanged subtrees.
-
-#### Rewriting Shared Data
-
-Without `memo`, a rewrite evaluates a shared node once per path that reaches it,
-like any other structural function. Each occurrence of a changed node is rebuilt
-separately, so the result loses the sharing of its input, and the cost grows
-with the number of paths rather than the number of nodes. Applied to the
-61-node DAG above, `simplify` would evaluate $2^{61}-1$ node occurrences, even
-though nothing in it changes. Rewrites over data that may be shared should use
-[`match recursive memo`](#memoization-match-recursive-memo), which rewrites
-each distinct node once and gives every request of that node the same result
-node, preserving the sharing of the input.
-
-#### Copyability of Retained Fields
-
-When a child changes, constructing a new parent requires copying any
-non-recursive payload fields (such as variable names, source locations, or
-dictionary keys). The compiler verifies that all non-recursive fields across all
-rebuilt constructors conform to `Copyable`. If a constructor contains a
-non-copyable resource (such as a unique file handle), automatic rebuilding is
-disallowed for that case. `case recur rebuilt` then does not cover that
-constructor: an earlier arm must handle it, or the match is reported as
-non-exhaustive.
-
-#### Fixed-Point Rewriting
-
-A single call to `simplify` performs one bottom-up pass. To apply rewrites until
-a fixed point is reached, use an ordinary `while` loop with an identity check:
-
-```mojo
-var current = e
-while True:
-    var next = simplify(current)
-    if next is current:
-        break
-    current = next
-```
-
-Because `is` is a single pointer comparison, detecting that a pass produced no
-changes is extremely fast. The loop terminates only if a pass eventually returns
-the same node. A rewrite that keeps allocating equal but distinct nodes will
-not satisfy this check; termination of each pass does not guarantee convergence.
-
-### Owned Subjects (`var e: Expr`)
-
-By default, structural functions borrow their subject, preserving the caller's
-original tree. When a function takes an owned subject (`var e: Expr`), it
-receives an owning handle:
-
-```mojo
-def simplify_owned(var e: Expr) -> Expr:
-    match recursive e:
-        case .add(recur .num(0), recur right):
-            return right
-        case recur rebuilt:
-            return rebuilt
-
-
-var y = simplify_owned(x^)
-```
-
-Taking an owned subject enables potential **in-place storage reuse**:
-
-- Before reusing a node's buffer, the runtime must verify that the node's
-  reference count is exactly 1. The compiler must also establish that no live
-  borrow, subsequent pattern, guard, arm, or cleanup needs the original
-  contents.
-- If an arm could fall through to a subsequent arm, the original children must
-  remain intact. In such cases, child calls receive copied handles to prevent
-  premature consumption of the node.
-- Once the original value is definitively no longer needed, its storage can be
-  recycled directly for the new parent, provided reuse respects live origins
-  and preserves observable copying and destruction effects.
-
-### Parallel Evaluation Considerations
-
-Child computations within an arm are often independent and could theoretically
-execute in parallel. However, parallel execution introduces complexities
-regarding side effects, thread synchronization, error handling, and memo table
-contention. For v1, child evaluation follows a strictly deterministic sequential
-order.
-
-### Ownership and Error Handling
-
-Structural functions integrate seamlessly with Mojo's typed error model:
-
-1. **Pattern Errors:** If an error is raised during the evaluation of a child
-   requested in a pattern, the error propagates into the parent frame as if the
-   pattern itself raised. No further arms are attempted for that node.
-2. **Body Errors and `try`/`except`:** An error raised by `recur` within an arm
-   body can be caught using a standard `try`/`except` block. For example, in an
-   evaluator for a language with an `or_else` fallback construct:
-
-   ```mojo
-   case .or_else(body, fallback):
-       try:
-           return recur body
-       except:
-           return recur fallback
-   ```
-
-3. **Unwinding:** If an unhandled error escapes, the runtime unwinds the
-   explicit frame stack, properly releasing all pending frames and temporary
-   results without leaking memory.
-
-## Compiler Checking and Verification
-
-### Exhaustiveness Checking
-
-Every constructor of an inductive enum must be covered by an unguarded arm or a
-catch-all (`case _`, or `case recur rebuilt` for the constructors it can
-[rebuild](#copyability-of-retained-fields)). Missing a constructor produces a
-compile-time error:
-
-```text
-error: non-exhaustive structural match: missing Expr.if_else
-```
-
-#### Maranget's Pattern-Matrix Algorithm
-
-Unlike standard enums with finite combinations, inductive data structures
-represent an infinite universe of possible trees. Standard bitset enumeration
-cannot check nested patterns over recursive types.
-
-To verify exhaustiveness and detect unreachable arms, the compiler implements
-**[Maranget's pattern-matrix algorithm][maranget]**, the gold standard used in
-OCaml and Rust. The algorithm expands only the finite prefix of the tree
-inspected by the patterns:
-
-- For child containers, sequence patterns like `.array([])` and
-  `.array([first, *rest])` are treated as constructor families, where `*rest`
-  covers all lengths greater than or equal to the prefix.
-- Guarded arms and refutable result patterns (e.g. `recur .num(0)`) do not count
-  toward coverage because they may fail at runtime.
-- For open enums (declared with `_enum_is_exhaustive = False`, see
-  [Declaration and Syntax](#declaration-and-syntax)), external modules must
-  provide a catch-all arm. When the function returns its subject's type,
-  `case recur rebuilt` is a good choice: the rebuild is generated with the
-  declaration, so it also handles cases added later.
-
-### Structural Descent Verification
-
-To establish structural descent, every structural call must pass a
-**proven child expression**—a value the compiler can prove is a strict
-structural sub-element of the current subject.
-
-The compiler establishes proof of descent from:
-
-1. Pattern variables bound to recursive positions of the subject.
-2. Bindings obtained by matching over an already-proven child.
-3. Elements obtained by iterating over, or indexing, an immutable view of a
-   child container.
-
-#### Preservation of Proofs Across Control Flow
-
-The compiler tracks child provenance across variable bindings and assignments:
-
-- If a child variable is reassigned to a newly constructed node or an unrelated
-  value, the proof of descent is invalidated, and subsequent `recur` calls on
-  that variable are rejected.
-- At control-flow join points (such as `if`/`else` branches), all incoming paths
-  must supply a proven strict descendant of the same subject.
-- Arbitrary helper functions returning an inductive value do not carry proof of
-  descent; only structural pattern bindings and verified container projections
-  qualify.
-
-### Termination Guarantees
-
-Because every structural call strictly descends to a sub-element of a finite,
-acyclic DAG, every descending chain of structural calls is finite. The whole
-computation terminates if each activation performs finite local work and issues
-finitely many child requests. This follows directly by the principle of
-well-founded structural induction.
-
-Arm bodies remain regular Mojo code. While the compiler guarantees that `recur`
-descends, it does not prove that arbitrary loops or external functions within an
-arm will terminate, or that an arm will stop requesting the same child. The
-compiler emits helpful diagnostics in two common scenarios:
-
-- **Warning on Unmarked Child Recursion:** Emitted when a structural function
-  invokes another structural function on a child using an ordinary function call
-  instead of `recur`.
-- **Warning on Native Recursion:** Emitted when an ordinary function attempts to
-  recurse directly on an inductive child, warning the developer that native
-  stack frames will grow with tree depth.
-
-### Explicit Stack Lowering and Bounded Stack Use
-
-In standard programming languages, deep recursion consumes native stack frames,
-leading to crashes on large trees.
-
-Mojo guarantees that native stack usage for structural traversal and release
-remains strictly bounded ($O(1)$) through **explicit stack lowering**:
-
-- Structural functions are lowered onto an explicit heap-allocated frame stack.
-- Calling `recur` pushes a logical frame onto the heap stack rather than
-  allocating an OS call stack frame.
-- Releasing an inductive value operates iteratively via a worklist.
-- Derived operations (`Equatable`, `Hashable`, `Writable`) execute iteratively.
-
-This bound applies to traversal through recursive positions. Ordinary calls in
-arm bodies and non-recursive payload operations, including destructors, retain
-their own stack behavior.
-
-#### Debugger and Tooling Integration
-
-To maintain an excellent developer experience, compiler debug metadata maps
-heap-allocated frames to logical call frames. Debuggers (such as LLDB) and
-profilers can reconstruct logical backtraces, allowing developers to step
-through recursive algorithms exactly as they were written.
-
-#### Hybrid Execution Optimization
-
-To maximize performance on shallow trees while retaining safety on deep ones,
-the runtime can employ a hybrid strategy: executing on the native stack up to a
-threshold chosen for the target's stack budget and generated frame sizes, and
-switching to the explicit heap stack when that limit is reached.
-
-In the FP Mojo prototype's [recorded x86-64 benchmarks][architecture], with
-minimal work per clause, a hand-written explicit-stack loop took about 2.4x
-the time of native recursion on a balanced tree of 9,556 values; `fp.match`
-took about 3x. On a chain 10,000 levels deep, the ratios were about 0.9x and
-1.2x respectively. Separate tests validate evaluation and cleanup at a million
-levels; they do not establish a universal failure depth for native recursion.
-
-## Derived Operations
-
-For inductive enums whose payloads conform to standard traits, the compiler
-automatically derives implementations using `EnumLike` and its description of
-children:
-
-- **`Hashable`:** Traverses the DAG in a single iterative pass, caching digests
-  for shared nodes during the call. Each unique node is hashed exactly once,
-  combining the case tag, non-recursive payloads, and child digests. This avoids
-  exponential hashing on shared DAGs.
-- **`Equatable`:** Iteratively compares node tags and payloads. When comparing
-  two DAGs, the runtime records pairs of nodes that have already compared equal,
-  preventing duplicate traversals of shared subgraphs.
-- **`Writable`:** Iteratively formats the tree into a text stream. Shared nodes
-  are expanded structurally (meaning output text size can grow exponentially if
-  deeply shared DAGs are formatted as expanded trees).
-
-Payload equality and hash results must remain stable during each call; these
-operations do not take a snapshot of external mutable state. Hash combination
-must also respect container equality: equal dictionaries must hash equally
-regardless of insertion order.
-
-### Equality Identity Short-Circuiting
-
-Handles pointing to the exact same node (`e1 is e2`) do not automatically skip
-payload comparison unless the compiler can prove that the payload's `==`
-operator is reflexive and that skipping the comparison has no observable
-effects. Floating-point NaN is a counterexample to reflexivity: `NaN != NaN`,
-even when both handles refer to the same node containing it.
-
-### Digest Caching Between Calls
-
-By default, nodes do not cache hashes between calls, because non-recursive
-payloads could depend on external mutable state. Storing permanent digests
-inside nodes would require the compiler or an explicit checked capability to
-establish stable hash and equality behavior for the node's lifetime, and that
-skipping later hash calls preserves observable effects. Neither `Hashable` nor
-shallow immutability alone establishes these properties.
-
-The cost is that every hash call walks the value: hashing a handle costs
-$O(V + E + H)$ over the subgraph it reaches, not $O(1)$. Hash-consing and
-common-subexpression tables keyed by subtrees, a staple of compiler IRs, hash
-each new node as it is built, so building a deep value through such a table can
-take time quadratic in its depth. An opt-in way to store digests is an
-[open question](#open-questions).
-
-## Alternatives Considered
-
-- **Other Storage Strategies:** Owned boxes and region arenas are compared in
-  detail in [Choosing a Storage Strategy](#choosing-a-storage-strategy).
-- **Multiple Storage Declarations:** Allowing declarations to choose their
-  storage strategy (e.g. `@arena` vs `@shared`) was considered and rejected.
-  Two kinds of inductive values with different copying, lifetime, and
-  reclamation rules would confuse users and split libraries. Shared atomic
-  reference counting is the single storage strategy.
-- **Unmarked Recursion (Lean/Coq/Agda style):** Languages like Lean and Coq
-  allow standard function calls and verify descent automatically. We require the
-  explicit `recur` marker because:
-  1. It clearly distinguishes stack-lowered structural calls from ordinary
-     function calls.
-  2. It is syntactically necessary for requesting child results within pattern
-     destructuring.
-- **Clause-Only Match Expressions:** An expression-based `match` construct was
-  considered. We chose a statement-based `match recursive` form because it
-  integrates naturally with Mojo's multi-statement arm bodies, imperative
-  loops, local variables, and typed error handling (`raises`/`try`).
-- **Automatic Memoization:** The FP Mojo prototype memoizes automatically
-  whenever the result type is copyable. However, because arm bodies may execute
-  arbitrary side effects, native Mojo requires memoization to be explicitly
-  requested via `match recursive memo`.
-- **Separate Rewrite Constructs:** Providing a dedicated `rewrite` keyword was
-  evaluated. We chose `case recur rebuilt` instead, providing identical
-  functionality inside `match recursive` without introducing additional language
-  keywords.
-
-## Implementation Staging
-
-Inductive types and their structural computation model should be accepted
-together, so recursive storage does not ship with checked recursion left
-undecided. We propose implementing that agreed design in three structured
-phases:
-
-### Phase 1: Declarations, Storage, and Cleanup
-
-- Parsing of `inductive enum` syntax and verification of recursive positions.
-- Heap node representation with atomic reference counting.
-- Synthesis of the `EnumLike` conformance with immutable payload access.
-- Iterative worklist deallocation in `__deinit__`.
-- Shallow pattern matching support.
-
-### Phase 2: Structural Functions and Stack Lowering
-
-- Parsing of `match recursive` and `recur` in patterns and arm bodies.
-- Implementation of Maranget's pattern-matrix exhaustiveness checker for nested
-  constructors and child containers.
-- Structural descent tracking in the compiler semantic analyzer.
-- Coroutine-style frame splitting and explicit heap stack lowering.
-- Continuation tail-call optimization.
-
-### Phase 3: Transformations and Derived Operations
-
-- Automatic node reconstruction (`case recur rebuilt`) with copyability checks.
-- Identity-keyed memoization (`match recursive memo`).
-- Derived `Equatable`, `Hashable`, and `Writable` implementations.
-- In-place buffer reuse optimizations for unique owned subjects (`var`).
-
-## The FP Mojo Prototype
-
-We have implemented and verified the core concepts of this proposal in
-[FP Mojo][fp], an open-source functional programming library built for Mojo
-1.1. Alongside pipelines, lazy iteration, and typed results, it provides
-inductive data types and exhaustive structural pattern matching as an ordinary
-library, with no compiler changes. It is published under the Apache 2.0 license
-as `fp_mojo` in the [Modular community channel][fp-package], and is verified on
-Linux x86-64 and macOS arm64.
-
-### The First Example in FP Mojo
-
-The [first example](#a-first-example), written with FP Mojo, runs on Mojo 1.1
-today and prints 5 twice:
+A few properties follow directly from this setup:
+
+- `Expr` is move-only (`Owned[Expr]` is not `Copyable`). `borrowed_visit`,
+  `bottom_up_fold`, and `structural_eq` borrow payloads through
+  `ChildHandle.deref` without cloning payloads or touching reference counts.
+- Dropping `tree` runs `Owned.__deinit__`, which extracts `Owned[Expr]`
+  children via reflection and frees them iteratively with no atomic operations.
+- Replacing `Owned[Expr]` with `Indirect[Expr]` adds O(1) DAG sharing and
+  enables `bottom_up_fold_memoized` without changing `Eval`.
+
+### Tier 2: One-Layer Typed Folding and Rewriting (`LayeredInductive`)
+
+When a transformation wants recursive children to arrive already replaced by
+their folded result type—such as `Add[Int]` during evaluation or
+`If[Int, Node[Expr]]` for demand-driven branch selection—or wants persistent
+bottom-up rewriting that reuses unchanged nodes by identity, Tier 2 introduces
+a `Data` declaration with a one-layer constructor family `Layer[R]`, backed by
+`Node[F]` conforming to `LayeredInductive`:
 
 ```mojo
 import fp
-from fp.adt import Data, Cases, Node, Value
+from fp.adt import Cases, Data, Node, Value
 from fp.matching import Next
 
 
@@ -1421,129 +196,465 @@ def main():
     print(evaluate(simplify(x)))  # 5
 ```
 
-A library cannot add syntax, so FP Mojo expresses each construct of the native
-design with types and functions:
+Because `Node[Expr]` refines `InductiveUnion`, every Tier 1 algorithm works on
+`Node[Expr]` directly alongside `fp.match` and `fp.rewrite`.
 
-| Native Proposal                                   | FP Mojo                                                                                      |
-|:--------------------------------------------------|:---------------------------------------------------------------------------------------------|
-| `inductive enum Expr` with `case add(Self, Self)` | A `Data` type whose `Cases` list constructor structs; recursive fields use the parameter `R` |
-| Handle to a shared immutable node                 | `Node[Expr]`, an `ArcPointer` to an immutable cell                                           |
-| Iterative release                                 | [`Node.__deinit__`][data] releases children in a loop                                        |
-| `case .add(recur left, recur right)`              | A clause taking `Add[Int]`: fields declared with the result type arrive evaluated            |
-| Stored child (`then_branch`)                      | A field declared as `E` arrives as stored, as in `If[Int, E]`                                |
-| `return recur then_branch`                        | The clause returns `Next(c.then)` to continue with that child                                |
-| `case recur rebuilt`                              | `fp.rewrite` with `fp.when` rules; unchanged nodes are reused                                |
-| Per-node arguments                                | A `context=` value passed unchanged to every clause                                          |
-| `match recursive memo`                            | Automatic: a shared node is evaluated once when the result is `Copyable`                     |
-| Explicit stack                                    | `fp.match` runs one loop over a stack of pending values                                      |
-| Missing-constructor error                         | Compile-time error `fp.match: constructor ... has no clause that cannot decline`             |
+## Core Protocols
 
-FP Mojo can also match two or three values at once, which bears on
-[multi-subject recursion](#open-questions).
+To keep both tiers composable without forcing unused requirements onto simpler
+types, the contract is factored into small traits:
 
-### What It Validates
+```mojo
+comptime Value = Movable & Deinitable
 
-The prototype's test suite validates:
 
-- Shared immutable nodes backed by atomic reference counts.
-- Iterative cleanup on trees **1,000,000 levels deep** without stack overflows.
-- Exhaustiveness checking and rejection of missing constructors.
-- Lazy evaluation of pattern-requested children.
-- Non-destructive bottom-up rewriting with identity reuse.
+trait SumView:
+    """A closed sum value whose active constructor can be identified and borrowed immutably."""
+    comptime Cases: CaseList
+    def tag(self) -> Int: ...
+    def get[o: ImmOrigin, //, i: Int](ref[o] self) -> ref[o] Self.Cases.Case[i]: ...
 
-### Where the Native Design Differs
 
-In the prototype, `Next` checks for decreasing height at runtime; the native
-proposal instead checks structural descent in the compiler. The prototype also
-copies clause payloads where the native design can borrow, and memoizes shared
-nodes automatically when results are `Copyable`.
+trait ChildHandle(Movable, Deinitable):
+    """A recognizable recursive child handle with immutable origin-preserving deref."""
+    comptime Target: Value
+    def deref[o: ImmOrigin, //](ref[o] self) -> ref[o] Self.Target: ...
 
-Native syntax, arbitrary `recur` requests in arm bodies, changing per-node
-arguments, mutual structural functions, and owned storage reuse go beyond this
-prototype. So do `Dict` children, nested and result patterns, derived
-operations, the `EnumLike` interface, open enums, and compile-time use. These
-require compiler implementation and validation of their own.
+
+trait Identifiable:
+    """Optional stable allocation identity and sharing check for memoization."""
+    def identity(self) -> Int: ...
+    def shared(self) -> Bool: ...
+
+
+trait InductiveUnion(SumView):
+    """Tier 1: a finite recursive sum whose structural children are `Self.Child` handles."""
+    comptime Child: ChildHandle
+
+
+trait Data:
+    """A one-layer algebraic constructor family parameterized by recursive position `R`."""
+    comptime Layer[R: Value]: CaseList
+
+
+trait LayeredInductive(InductiveUnion):
+    """Tier 2: an `InductiveUnion` that also exposes a `Data.Layer[R]` family."""
+    comptime Of: Data
+```
+
+### Immutable Origin-Preserving Access
+
+Holding a mutable handle variable (`var h = Indirect(x)`) must not allow
+mutating shared inductive storage. Both `ChildHandle.deref` and `SumView.get`
+bind their returned reference to an explicit `o: ImmOrigin`:
+
+```mojo
+var h = Indirect(Lit(1))
+h.deref().value = 2  # error: expression must be mutable in assignment
+```
+
+For inline `Variant`-backed sums (`Choice`, `Result`, and user-defined
+`InductiveUnion` structs), `Cases.project[i](self)` reflects over the owning
+struct to locate its unique inline `Cases.Subject` field—rejecting structs with
+zero or multiple subject fields at compile time—and returns an immutable
+reference tied to `o`.
+
+### Protocol Laws
+
+Generic libraries rely on a small set of behavioral laws rather than assuming a
+single physical representation:
+
+- **Case coherence:** `tag()` returns an index `i` in `0..<Cases.count`
+  matching the active case, and `get[i]()` borrows `Cases.Case[i]` immutably.
+- **Borrow preservation:** References returned by `get` and `deref` cannot
+  outlive their source handle or acquire mutability.
+- **Structural finiteness:** Safe constructors build a finite acyclic graph;
+  published child links are not backpatched.
+- **Child correspondence:** Reflection discovers children in declaration and
+  container element order, preserving multiplicity (`Add(x, x)` has two child
+  occurrences even when memoization evaluates `x` once).
+- **Controlled release:** Every owned child edge is released once, and the
+  final-owner transition enters iterative worklist teardown.
+- **Identity validity (`Identifiable`):** While a handle remains alive during a
+  traversal, `identity()` uniquely identifies its allocation and cannot collide
+  with a recycled address.
+
+## Recognizable Child Handles and Storage Policies
+
+Because `InductiveUnion` abstracts over `Child: ChildHandle`, different storage
+models share the same traversal, equality, and reclamation machinery:
+
+| Representation | Ownership | Refcount | DAG Sharing | `ChildHandle` | `Identifiable` | Conformance |
+|:---------------|:----------|:---------|:------------|:--------------|:---------------|:------------|
+| `Owned[T]` | Unique, move-only (`take()`) | None | No | Yes | No | Via user `InductiveUnion` |
+| `Indirect[T]` | Shared (`ImplicitlyCopyable`) | 32-bit atomic | Yes | Yes | Yes | Via user `InductiveUnion` |
+| `Node[F]` | Shared (`ImplicitlyCopyable`) | 32-bit atomic + height + `MAY_SHARE` | Yes | Yes | Yes | `LayeredInductive` |
+| `Choice[F]`, `Result`, `ControlFlow` | Inline (`Variant`) | None | No | — | No | `SumView` |
+
+Each representation serves a distinct point in the design space:
+
+- **`Owned[T]`** stores a single heap pointer with no reference-count header,
+  supporting move-only payloads, consuming extraction via `take()`, and
+  zero-atomic iterative teardown.
+- **`Indirect[T]`** wraps `T` in a single atomic-refcounted allocation with
+  O(1) sharing and `Identifiable` support, without requiring a `Data.Layer[R]`
+  declaration.
+- **`Node[F]`** allocates an 8-byte header (a 32-bit atomic reference count, a
+  31-bit height up to `2,147,483,647` levels, and bit-31 `MAY_SHARE`) followed
+  immediately by only the active constructor, sized to that constructor rather
+  than the largest case. Cells are 16-byte aligned; when a type has at most 16
+  constructors, the low 4 bits of the handle hold the case tag so dispatch
+  reads no memory (wider types store the tag inline in the cell).
+- **Inline sums (`Choice[F]`, `Result[T, E]`, `ControlFlow[B, C]`)** conform to
+  `SumView` with no heap allocation and participate directly in non-recursive
+  `fp.match`.
+- **Future handles**, such as arena-backed handles, can conform to
+  `ChildHandle` (and optionally `Identifiable`) to reuse all Tier 1 libraries
+  unchanged.
+
+Rationale: Different workloads have irreconcilable ownership trade-offs. A
+linear AST pass benefits from zero-atomic `Owned[T]`; a persistent compiler IR
+needs shared DAGs so 60 nested `Add(x, x)` layers occupy 61 nodes instead of
+`2^61 - 1`; and non-recursive sums belong inline in a `Variant`. Centering the
+contract on traits and recognizable handles lets all of them interoperate.
+
+## Child Discovery and Ownership
+
+For generic traversal and teardown to work reliably, reflection needs an exact
+boundary between recursive child slots and ordinary payload fields.
+
+### Recognized Child Positions
+
+Given an `InductiveUnion` `S` with child handle `H = S.Child`, compile-time
+field reflection (`reflect[C].field_types()`) recognizes three child shapes in
+[`_reclaim.mojo`][reclaim]:
+
+- `H`: a single structural child.
+- `List[H]`: an ordered sequence of structural children.
+- `Optional[H]`: an optional structural child.
+
+All other field types are treated as opaque non-recursive payloads. Reflection
+never walks internal container buffers (such as `List`'s backing pointer) and
+never descends into unrelated user pointers or payload structs. For Tier 2
+`Data` declarations, compile-time admission compares `F.Layer[Node[F]]` against
+a private sentinel layer and rejects any field depending on `R` outside `R`,
+`List[R]`, or `Optional[R]`.
+
+### Semantic Children vs. Physical Ownership
+
+Following the separation between logical recursors and physical reference
+scanning in Lean 4:
+
+- **Traversals and folds** follow only semantic children (`S.Child`,
+  `List[S.Child]`, `Optional[S.Child]`). A `String` payload or auxiliary handle
+  is ordinary payload data, not a recursive child.
+- **Destruction** still releases all physical ownership, including ordinary
+  payloads. Worklist reclamation bounds native stack depth along recognized
+  child links, while non-recursive payload destructors run normally once a
+  cell's child handles have been detached.
+
+## Iterative Worklist Reclamation
+
+Iterative teardown has a subtle edge case with shared children. Consider a
+repeated-child DAG built by `x0 = Num(0)` and `x(n+1) = Add(x_n, x_n)` where
+only the root is retained externally. Every child has reference count 2—both
+references owned by the same parent. A naive worklist destructor that only
+enqueues fields with `count == 1` skips both fields; releasing the first drops
+the count to 1, and releasing the second triggers synchronous recursive
+`__deinit__`, overflowing the stack at depth `n`.
+
+To handle repeated children cleanly, `Node[F]`, `Indirect[T]`, and `Owned[T]`
+share one reflection-based steal-and-drop-ref worklist in
+[`_reclaim.mojo`][reclaim], modeled on Lean 4's `lean_dec_ref_cold` and Rust's
+`Arc::into_inner` ownership transfer:
+
+1. When a handle releases the final reference to a cell (or always, for unique
+   `Owned[T]`), `__deinit__` enters the iterative worklist. If reflection shows
+   that the target type contains no recursive child fields, the worklist is
+   elided at compile time and the cell is freed directly.
+2. For each cell popped from the pending worklist, reflection inspects the
+   active constructor (or the inline `SumView` and direct struct fields for
+   `Indirect` and `Owned`):
+   - It detaches every child handle out of the cell (zeroing direct child
+     slots, popping `List` elements, and taking `Optional` values) *before*
+     destroying the remaining payload.
+   - For each detached handle, it immediately decrements one reference. In
+     `Add(x_n, x_n)`, the first field decrements `2 -> 1` (not queued) and the
+     second decrements `1 -> 0` (queued onto the worklist). For `Owned[T]`,
+     every non-null detached handle is queued directly with no atomic
+     operations.
+3. The childless cell's remaining payload is destroyed and its allocation is
+   freed before the loop moves to the next pending cell.
+
+Leaf cells allocate no worklist buffer, and both 1,000,000-deep chains and deep
+repeated-child DAGs release in constant native stack space.
+
+## Generic Traversal, Folding, and Memoization
+
+The same reflection primitives that drive iterative teardown also power generic
+traversals across both tiers.
+
+### Tier 1 Generic Algorithms
+
+The algorithms in [`algorithms.mojo`][algorithms] depend only on
+`fp.adt.protocols` and private traversal and memo helpers; they have no
+knowledge of `Node`, `Choice`, `Indirect`, `Owned`, or `Data`:
+
+- **`borrowed_visit(root, visitor)`** performs pre-order iterative DFS,
+  passing each active constructor to
+  `BorrowVisitor.visit[C](mut self, ref payload: C) raises Error` by immutable
+  borrow.
+- **`bottom_up_fold(root, handler)`** and **`bottom_up_fold_mut(root, handler)`**
+  perform post-order iterative folds, passing each borrowed constructor along
+  with a borrowed `Span[Result]` of its folded child results. `FoldHandler.fold`
+  takes `mut self` so stateful algebras (counters, interners, diagnostics) need
+  no interior mutability, and `comptime Error: Value = Never` propagates typed
+  errors while unwinding pending frames and partial results cleanly.
+  Fixed-arity unions lower onto compact 16-byte frames with inline right-leaf
+  evaluation, stack `Array` spans for arity 1 and 2, and single-suspending-case
+  tag elision; unions with `List` or `Optional` children use a 24-byte cursor
+  frame.
+- **`bottom_up_fold_memoized(root, handler)`** and
+  **`bottom_up_fold_memoized_mut`** provide explicit opt-in DAG memoization
+  gated at compile time on `S.Child: Identifiable` and `H.Result: Copyable`,
+  evaluating each shared child at most once per invocation.
+- **`structural_eq(a, b)`** compares two values iteratively, requiring every
+  non-child field to conform to `Equatable`. When `S` or `S.Child` conforms to
+  `Identifiable`, equal identities short-circuit immediately without descending
+  into shared subgraphs.
+
+### Tier 2 Matching and Rewriting
+
+In [`_engine.mojo`][engine], `fp.match` and `fp.rewrite` verify constructor
+membership, field modes (raw stored child vs. folded result), exhaustiveness,
+clause reachability, result and error agreement, and context types at compile
+time, then lower statically into one of three executors:
+
+1. **Inline borrowed dispatch** handles non-recursive subjects (`Choice`,
+   `Result`, `ControlFlow`, `Ior`, any `SumView`, `Optional`, tuples, and
+   ordinary values) as well as single-`Node` matches that neither fold any
+   recursive field nor return `Next`, allocating no frame stack.
+2. **Fixed-arity fast path** is selected at compile time whenever there is no
+   `rewrite`, no `Next`, no `fp.when` guards, and every folded field is a
+   direct `Node[F]` child:
+   - The root's cached height `h` bounds frame depth (`<= h - 1`) and value
+     depth (`<= (max_arity - 1) * (h - 1)`) upfront. Trees up to height 64 use
+     a pinned inline stack slab (capped at 2 KB for values) with zero heap
+     allocations; deeper trees perform one exact upfront allocation. Both run
+     the same unchecked-push loop with no capacity checks or reallocations.
+   - When unmemoized with at most 8 constructors and folded arity at most 2,
+     the 1-bit child ordinal packs into bit 3 of the 16-byte-aligned handle
+     word (8 bytes per frame), dispatching resume states on the low 4 bits of
+     the frame word with the final suspending constructor as an unconditional
+     `else`.
+   - Leaf right children evaluate inline, and the most recent child result
+     stays in a local accumulator register.
+3. **General iterative loop** supports `fp.when` guards, height-checked `Next`
+   continuations, `List` and `Optional` folded fields, and persistent
+   `fp.rewrite` with unchanged-parent identity reuse, pruning non-suspending
+   constructors from resume dispatch.
+
+### Library-Controlled Memoization
+
+Memoization changes evaluation counts for effectful callbacks and requires
+`Copyable` results, so memoization policy is kept explicit and separate from
+traversal:
+
+- **Tier 1** makes memoization opt-in (`bottom_up_fold` vs.
+  `bottom_up_fold_memoized`).
+- **Tier 2** preserves `fp.match`'s automatic DAG memoization for `Copyable`
+  results while avoiding its cost on strict trees through two shared
+  mechanisms:
+  - **`MAY_SHARE` strict-tree bit:** Because `Node[F]` is immutable and
+    acyclic, any internal sharing within `root` has a lowest common ancestor
+    whose construction observed `count > 1` or `MAY_SHARE == 1` on a direct
+    child. Bit 31 of the height word records this during the existing header
+    load in `Node.__init__`. Checking this bit once at entry dispatches strict
+    trees to the unmemoized loop with zero per-node refcount reads (matches
+    with `Next` remain memoized because a continuation can jump to an external
+    DAG).
+  - **Out-of-line pointer memo table ([`_memo.mojo`][memo]):** When memoization
+    is active, the traversal loop carries only an 8-byte null pointer until the
+    first shared node is stored (0 bytes when unmemoized), delegating lookup,
+    insertion, and cleanup to `@no_inline` helpers over an append-only
+    Fibonacci-hashed open-addressed pointer table. Owned `Next` targets bypass
+    memoization because their cell addresses may be reused once freed.
+
+## Integration with `EnumLike` and Pattern Matching
+
+The [`enums.md`](enums.md) proposal defines `EnumLike` with:
+
+```mojo
+# FIXME: Prefer an interior origin so payload refs preserve subject
+# mutability cleanly.
+def _unsafe_get_enum_payload[
+    id: Int
+](ref self) -> ref[self] TypeList[Self._enum_case_types]()[id]:
+    ...
+```
+
+Currently, `ref[self]` is mutable whenever the handle variable is mutable,
+which is unsound for shared immutable handles such as `Indirect`, `Node`, or a
+future shared inductive enum. Updating `EnumLike` (or the upcoming `UnionLike`
+/ `SumType` trait) to provide immutable origin-preserving projection—for
+example, through `comptime _enum_payloads_are_mutable: Bool = True` or an
+`ImmOrigin` borrow accessor—lets native enums and unions satisfy `SumView`
+directly.
+
+With that single change in place:
+
+- `SumView` becomes a thin adapter or alias over native union metadata,
+  removing the manual `tag()` and `get()` methods from user-defined
+  `InductiveUnion` types.
+- Shallow native `match`, `if case`, and `while case` work on inductive values
+  without triggering recursion, while recursive operations compose through
+  `InductiveUnion` libraries.
+
+## Prototype and Measurements
+
+The complete design—Tier 1 protocols, `Owned[T]`, `Indirect[T]`, `Node[F]`,
+shared worklist release, generic algorithms, pointer memoization with
+`MAY_SHARE`, and the specialized `fp.match` engine—is implemented on Mojo 1.2.0
+(`2016d0cd`) in [FP Mojo (`8d633f7`)][fp].
+
+### AOT `-O3` Benchmarks (Linux x86-64, Mojo 1.2.0)
+
+Measured with `tests/benchmarks/bench_match.mojo` and
+`tests/benchmarks/bench_node.mojo` (paired alternating runs, 9 samples per
+median, checksum-verified against hand-written native recursion and native
+`ArcPointer`). Ratios are `library / native`:
+
+| Benchmark | Workload | Baseline (`main`) | Revised (`8d633f7`) |
+|:----------|:---------|------------------:|--------------------:|
+| `match_balanced` | 9,556-node balanced `BenchExpr` tree (`Num`/`Add`/`Neg`, depth 18) | `4.44×` | `1.03–1.07×` (`12.3–13.0 µs` vs `11.7–12.6 µs`) |
+| `match_chain` | 10,000-deep left-leaning chain | `1.43×` | `0.34–0.35×` (`28.7–39.2 µs` vs `84.1–113.7 µs`) |
+| `match_large` | 262,143-node full binary tree | `4.40×` (`1,644 µs`) | `1.17×` (`426 µs` vs `364 µs`) |
+| `node_revisions` | 32 path-copy edits + match + drop on 65,535-node shared DAG | `2.17×` (`15.41 ms`) | `0.93–0.96×` (`6.31–6.54 ms` vs `6.59–6.83 ms`) |
+| `node_drop` | Drop 262,143-node binary tree | `0.88×` (`8.51 ms`) | `0.60×` (`5.86–5.92 ms` vs `9.67–9.84 ms`) |
+| `node_traverse` | Pre-order visit over 262,143-node binary tree | — | `0.51–0.54×` (`0.68–0.71 ms` vs `1.31–1.33 ms`) |
+| `rewrite_balanced` | Bottom-up persistent rewrite over 9,556-node tree | `1.39×` | `1.09–1.40×` |
+
+In `match_large`, LLVM applies accumulator tail-recursion elimination to integer
+addition in the hand-written `node_sum` baseline, halving its recursive calls;
+the general bottom-up matcher preserves left results across non-leaf right
+children to support non-associative and owning clauses. On
+[`test_match_many_clauses.mojo`][test-many] (16 constructors, 16 clauses),
+total AOT `-O3` `.text` size is `29,024` bytes.
 
 ### Validation Matrix
 
-| Feature                                     | Verified by Prototype Component                                |
-|:--------------------------------------------|:---------------------------------------------------------------|
-| **Shared Immutable Nodes**                  | [`Node` and `_Cell`][data]                                     |
-| **Iterative 1M-Deep Cleanup**               | [`Node.__deinit__`][data], [cleanup tests][cleanup]            |
-| **Exhaustiveness Verification**             | [`_admit` and constructor plans][engine]                       |
-| **Explicit Stack Execution**                | [`_run` and `_continue_with`][engine]                          |
-| **Lazy Child Evaluation**                   | [runtime tests][single]                                        |
-| **Container Children (`List`, `Optional`)** | [runtime tests][single]                                        |
-| **Rewriting with Identity Preservation**    | [rewrite tests][rewrite]                                       |
-| **Rejection of Non-Exhaustive Matches**     | [missing][missing], [guard][guard], [unreachable][unreachable] |
+| Property | Verified By ([FP Mojo `8d633f7`][fp]) |
+|:---------|:--------------------------------------|
+| Tier 1 `InductiveUnion` over `Owned`, `Indirect`, and `Node` | [`test_inductive_protocol.mojo`][test-inductive] (`-O0`, `-O3`, AOT ASAN) |
+| Move-only recursive trees and stateful `mut` folds | [`test_inductive_protocol.mojo`][test-inductive] |
+| Typed error propagation and leak-free unwind (ASAN) | [`test_inductive_protocol.mojo`][test-inductive], [`test_match_errors.mojo`][test-errors] |
+| 1,000,000-deep chain and repeated-child DAG teardown | [`test_match_cleanup.mojo`][test-cleanup], [`test_node_dag_release.mojo`][test-dag-release] (AOT ASAN) |
+| `MAY_SHARE` strict-tree proof, memo table resize, `Next` DAG safety, ternary fast path | [`test_inductive_protocol.mojo`][test-inductive] |
+| Immutable `deref`, ambiguous `Cases.project`, `Copyable` memo, `Equatable` eq | [`tests/compile_fail/inductive_*.mojo`][compile-fail-dir] (5/5 fixtures) |
+| Unified `SumView` matching (`Choice`, `Result`, `ControlFlow`, `Ior`, user sums) | [`test_match_single.mojo`][test-single], [`test_match_tuples.mojo`][test-tuples], [`test_inductive_protocol.mojo`][test-inductive] |
+| 16-clause scaling and exhaustiveness | [`test_match_many_clauses.mojo`][test-many] |
 
 ### Running the Prototype
-
-To clone and run the prototype test suite locally:
 
 ```bash
 git clone https://github.com/Spellbound-Mojo/fp_mojo.git
 cd fp_mojo
-git checkout 2c2b163ecec70c88440b336d4068cb6b3ac9f91b
-pixi run mojo run -I src docs/examples/expression.mojo
-pixi run mojo run -I src tests/runtime/test_match_single.mojo
-pixi run mojo run -I src tests/ownership/test_match_cleanup.mojo
-pixi run mojo run -I src tests/runtime/test_rewrite.mojo
-pixi run compile-fail --source --filter match_ --werror --jobs 2
+git checkout 8d633f7ed600c2078adbbdc98aa829ccc8049718
+pixi run mojo run -I src --Werror tests/runtime/test_inductive_protocol.mojo
+pixi run mojo run -I src --Werror tests/ownership/test_node_dag_release.mojo
+pixi run mojo run -I src --Werror tests/ownership/test_match_cleanup.mojo
+pixi run python scripts/compile_fail.py --filter inductive
+pixi run mojo build -I src -O3 tests/benchmarks/bench_match.mojo -o /tmp/bench_match && /tmp/bench_match
+pixi run mojo build -I src -O3 tests/benchmarks/bench_node.mojo -o /tmp/bench_node && /tmp/bench_node
 ```
 
-To use the published package in your own [Pixi](https://pixi.sh) project
-instead, add `https://repo.prefix.dev/modular-community` to the workspace
-channels and run `pixi add fp_mojo "mojo==1.1.0"`.
+## Initial Restrictions and Future Directions
 
-## Open Questions
+Starting from a narrow library core keeps both the language surface and the
+adoption path simple:
 
-1. **Syntax and Keywords:** Are `inductive enum`, `match recursive`, `recur`,
-   and `memo` the most natural keywords, or would alternative spellings (such as
-   `rec match` or `recurse`) better align with Mojo conventions?
-2. **Consuming Non-Copyable Payloads:** Should there be an explicit consuming
-   match construct that allows extracting non-copyable payloads from uniquely
-   owned nodes, and how should it signal failure if the node is shared?
-3. **Measure-Checked Recursion:** How should advanced structural continuations
-   checked by a user-defined measure function (e.g., Ackermann-like functions or
-   lexicographic descent) be expressed if needed?
-4. **Multi-Subject Recursion:** What syntax should be used for structural
-   recursion over multiple subjects simultaneously (e.g. zipping two trees or
-   comparing two inductive values)?
-5. **Verified User Containers:** What type-system capabilities or unsafe
-   contracts are needed to allow third-party custom child containers to
-   participate in structural recursion?
-6. **Parallel Traversal:** What formal execution guarantees should a future
-   parallel `match recursive` mode provide regarding side-effect ordering and
-   memoization?
-7. **Compile-Time Reification:** How should inductive values constructed at
-   compile time be serialized or materialized as static runtime globals?
-8. **Cached Digests:** What checked, opt-in capability should let a declaration
-   store a digest in each node, so that hashing costs $O(1)$ per call, and what
-   must it establish about the stability of payload hashing and equality?
-9. **Open Declarations:** Should open inductive enums have a dedicated spelling
-   (such as a decorator) instead of overriding `_enum_is_exhaustive`?
-10. **Generic Structural Functions:** What members should a synthesized
-    `Inductive` trait expose, and how should generic code type `recur` on
-    children of other members of an inductive group?
+- Initial child reflection covers `Self.Child`, `List[Self.Child]`, and
+  `Optional[Self.Child]`. Extending the same adapters to
+  `Dict[K, Self.Child]` and fixed tuples can follow once iteration order, key
+  copyability, and rebuilding semantics are settled.
+- Once `EnumLike` / `UnionLike` exposes immutable payload projection (as
+  outlined above), the core traits (`InductiveUnion`, `ChildHandle`,
+  `Identifiable`) and canonical handles (`Owned[T]` / `Indirect[T]`, or
+  equivalents layered over standard smart pointers) can move into the standard
+  library so independent libraries share one interoperable contract.
 
-[fp]: https://github.com/Spellbound-Mojo/fp_mojo/tree/2c2b163ecec70c88440b336d4068cb6b3ac9f91b
-[fp-package]: https://github.com/modular/modular-community/tree/main/recipes/fp_mojo
-[architecture]: https://github.com/Spellbound-Mojo/fp_mojo/blob/2c2b163ecec70c88440b336d4068cb6b3ac9f91b/docs/content/architecture/matching.md
-[data]: https://github.com/Spellbound-Mojo/fp_mojo/blob/2c2b163ecec70c88440b336d4068cb6b3ac9f91b/src/fp/adt/data.mojo
-[engine]: https://github.com/Spellbound-Mojo/fp_mojo/blob/2c2b163ecec70c88440b336d4068cb6b3ac9f91b/src/fp/matching/_engine.mojo
-[single]: https://github.com/Spellbound-Mojo/fp_mojo/blob/2c2b163ecec70c88440b336d4068cb6b3ac9f91b/tests/runtime/test_match_single.mojo
-[cleanup]: https://github.com/Spellbound-Mojo/fp_mojo/blob/2c2b163ecec70c88440b336d4068cb6b3ac9f91b/tests/ownership/test_match_cleanup.mojo
-[rewrite]: https://github.com/Spellbound-Mojo/fp_mojo/blob/2c2b163ecec70c88440b336d4068cb6b3ac9f91b/tests/runtime/test_rewrite.mojo
-[missing]: https://github.com/Spellbound-Mojo/fp_mojo/blob/2c2b163ecec70c88440b336d4068cb6b3ac9f91b/tests/compile_fail/match_missing_constructor.mojo
-[guard]: https://github.com/Spellbound-Mojo/fp_mojo/blob/2c2b163ecec70c88440b336d4068cb6b3ac9f91b/tests/compile_fail/match_guard_only.mojo
-[unreachable]: https://github.com/Spellbound-Mojo/fp_mojo/blob/2c2b163ecec70c88440b336d4068cb6b3ac9f91b/tests/compile_fail/match_unreachable_clause.mojo
-[storage-discussion]: https://forum.modular.com/t/pattern-matching-enum-proposals/3473/13
-[composition-discussion]: https://forum.modular.com/t/pattern-matching-enum-proposals/3473/50
-[named-fields-discussion]: https://forum.modular.com/t/pattern-matching-enum-proposals/3473/56
-[beans]: https://arxiv.org/abs/1908.05647
-[perceus]: https://doi.org/10.1145/3453483.3454032
-[mlkit]: https://doi.org/10.1145/512529.512547
-[maranget]: https://doi.org/10.1017/S0956796807006223
-[lean-runtime]: https://lean-lang.org/functional_programming_in_lean/Programming___-Proving___-and-Performance/Summary/
-[rust-recursive]: https://doc.rust-lang.org/stable/reference/types.html#recursive-types
+### Future consideration: Syntactic sugar and consuming reuse
+
+None of the functionality in this proposal requires new keywords. Once the
+library protocol and native union integration settle, optional extensions can
+layer directly on top:
+
+- **Recursive union declarations (`indirect case`):** Surface syntax lowering
+  onto a native union conforming to `InductiveUnion` with a recognizable handle
+  (`Indirect[Self]`, `Owned[Self]`, or compact `Node`-style storage) rather
+  than introducing a separate compiler-owned runtime.
+- **Structural `match recursive` / `recur`:** Statement-level structural
+  recursion with compiler-checked Maranget exhaustiveness, static descent
+  verification, and coroutine-style arm splitting, targeting the same
+  `InductiveUnion` contract and explicit-stack model.
+- **Consuming and copy-on-write transformations:** A separate, opt-in
+  capability for exclusivity-checked in-place reuse (Perceus / Lean 4 style),
+  kept distinct from the immutable borrowed base contract so sharing and
+  identity-based memoization remain sound.
+
+## Alternatives Considered
+
+- **Compiler-only `inductive enum` with a single mandatory ARC representation.**
+  An earlier draft proposed a compiler-managed `inductive enum` with one
+  reference-counted layout. Moving to a trait-and-reflection protocol supports
+  move-only `Owned[T]` trees, shared `Indirect[T]` / `Node[F]` DAGs, and future
+  arena handles under one contract without adding a new compiler runtime.
+- **Requiring `Data.Layer[R]` on every inductive type.** Many recursive
+  operations—visitors, structural equality, hashing, serialization, and generic
+  folds taking `Span[Result]`—do not need a parameterized constructor family.
+  Keeping `InductiveUnion` free of `Data.Layer[R]` and layering
+  `LayeredInductive` on top serves both use cases cleanly.
+- **Requiring `Copyable` or `Identifiable` on `InductiveUnion`.** Gating
+  memoization on `Child: Identifiable` and `Result: Copyable` lets move-only
+  `Owned[T]` trees still participate in stack-safe teardown, visits, folds, and
+  equality.
+- **Implicit memoization in Tier 1.** Memoizing shared nodes is observable for
+  stateful handlers. Tier 1 keeps memoization explicit (`bottom_up_fold` vs.
+  `bottom_up_fold_memoized`), while Tier 2 preserves `fp.match`'s existing
+  automatic memoization and avoids its runtime overhead on strict trees via
+  `MAY_SHARE`.
+- **Default copy-on-write mutation on shared handles.** Mutating through shared
+  handles requires per-node exclusivity checks and interacts with pointer-keyed
+  memoization. Keeping `ChildHandle.deref` strictly `ImmOrigin` preserves
+  immutability by default while leaving room for an explicit consuming or
+  copy-on-write capability later.
+
+## References
+
+- **Forum feedback:** Chris Lattner, [Companion Proposal: Inductive Enums and Structural Recursion (Post 15)][chris-feedback] (Nov 8, 2026)
+- **Mojo Enums and Unions Proposal:** [`enums.md`](enums.md)
+- **Mojo Pattern Matching Proposal:** [`pattern-matching.md`](pattern-matching.md)
+- **FP Mojo Prototype (`8d633f7`):** [Repository tree][fp] ([`protocols.mojo`][protocols], [`indirect.mojo`][indirect], [`data.mojo`][data], [`_reclaim.mojo`][reclaim], [`_memo.mojo`][memo], [`algorithms.mojo`][algorithms], [`_engine.mojo`][engine], [`matching.md`][architecture])
+- **Counting Immutable Beans:** Sebastian Ullrich and Leonardo de Moura, IFL 2019 / 2020 ([arXiv:1908.05647](https://arxiv.org/abs/1908.05647))
+- **Perceus:** Alex Reinking, Ningning Xie, Leonardo de Moura, and Daan Leijen, *Perceus: Garbage Free Reference Counting with Reuse*, PLDI 2021 ([doi:10.1145/3453483.3454032](https://doi.org/10.1145/3453483.3454032))
+- **Lean 4 runtime:** Iterative reference-counted object release ([`src/runtime/object.cpp`](https://github.com/leanprover/lean4/blob/3e00134f7966ba8eb89c8e50c88c3b2c4e5d44a7/src/runtime/object.cpp))
+- **Rust `Arc::into_inner`:** Iterative teardown pattern ([`std::sync::Arc::into_inner`](https://doc.rust-lang.org/std/sync/struct.Arc.html#method.into_inner))
+
+[chris-feedback]: https://forum.modular.com/t/companion-proposal-inductive-enums-and-structural-recursion/3570/15
+[fp]: https://github.com/Spellbound-Mojo/fp_mojo/tree/8d633f7ed600c2078adbbdc98aa829ccc8049718
+[protocols]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/src/fp/adt/protocols.mojo
+[indirect]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/src/fp/adt/indirect.mojo
+[data]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/src/fp/adt/data.mojo
+[reclaim]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/src/fp/adt/_reclaim.mojo
+[memo]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/src/fp/adt/_memo.mojo
+[algorithms]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/src/fp/adt/algorithms.mojo
+[engine]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/src/fp/matching/_engine.mojo
+[architecture]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/docs/content/architecture/matching.md
+[test-inductive]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/tests/runtime/test_inductive_protocol.mojo
+[test-errors]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/tests/runtime/test_match_errors.mojo
+[test-cleanup]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/tests/ownership/test_match_cleanup.mojo
+[test-dag-release]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/tests/ownership/test_node_dag_release.mojo
+[test-single]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/tests/runtime/test_match_single.mojo
+[test-tuples]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/tests/runtime/test_match_tuples.mojo
+[test-many]: https://github.com/Spellbound-Mojo/fp_mojo/blob/8d633f7ed600c2078adbbdc98aa829ccc8049718/tests/runtime/test_match_many_clauses.mojo
+[compile-fail-dir]: https://github.com/Spellbound-Mojo/fp_mojo/tree/8d633f7ed600c2078adbbdc98aa829ccc8049718/tests/compile_fail
